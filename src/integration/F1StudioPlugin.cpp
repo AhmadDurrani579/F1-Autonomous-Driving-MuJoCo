@@ -463,7 +463,7 @@ struct F1RacingPlugin {
         // Register MPC with the curvature-regularised racing line.
         try {
             controllerManager.addNamed(std::make_unique<MPCController>(
-                "/Users/ahmad/projects/F1-MuJoCo/tracks/custom_waypoints_regularized.csv"
+                "/Users/ahmad/projects/F1-MuJoCo/tracks/custom_waypoints_corner_v3_candidate.csv"
             ));
         } catch (const std::exception& error) {
             std::fprintf(
