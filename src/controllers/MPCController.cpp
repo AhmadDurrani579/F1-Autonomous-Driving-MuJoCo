@@ -104,8 +104,7 @@ void MPCController::update(
             toBicycleState(state);
 
         // Desired speed for initial MPC integration.
-        const double targetSpeed =
-            std::min(10.0, config_.maxSpeed);
+        const double targetSpeed = config_.maxSpeed;
 
         // Generate the next 20 racing-line references.
         const auto references = trackReference_.generate(

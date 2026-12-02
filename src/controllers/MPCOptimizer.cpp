@@ -66,6 +66,16 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
 
         MX steeringChange = steering - priorSteering;
 
+        MX previousSteeringChange =
+            (k == 0)
+                ? MX(0.0)
+                : priorSteering -
+                    ((k == 1)
+                        ? P(4 + 4 * N)
+                        : U(2 * (k - 2)));
+
+        MX steeringSecondDifference = steeringChange - previousSteeringChange;
+
         MX yawSteering = steering;
         MX nextPhysicalSteering = physicalSteering;
         MX nextPhysicalSteeringRate = physicalSteeringRate;
@@ -142,7 +152,9 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
             config_.accelerationWeight *
                 pow(acceleration, 2) +
               config_.steeringSmoothnessWeight *
-                  pow(steeringChange, 2);
+                  pow(steeringChange, 2) + 
+              config_.steeringSecondDifferenceWeight *
+                  pow(steeringSecondDifference, 2);
 
         speedConstraints.push_back(v);
         steeringRateConstraints.push_back(steeringChange);

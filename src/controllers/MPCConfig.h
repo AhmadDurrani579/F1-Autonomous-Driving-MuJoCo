@@ -11,8 +11,8 @@ struct MPCConfig {
     // Retained for baseline compatibility; not used by second-order prediction.
     double steeringResponseTime = 1.2;
     // Stationary steering-step fit; validate again under driving loads.
-    double steeringNaturalFrequency = 54.14;  // radians/second
-    double steeringDampingRatio = 0.378;
+    double steeringNaturalFrequency = 52.41;  // radians/second
+    double steeringDampingRatio = 0.988;
 
 
     // Vehicle geometry
@@ -25,7 +25,7 @@ struct MPCConfig {
     double maxAcceleration = 2.0;
 
     // Initial speed limit (m/s)
-    double maxSpeed = 10.0;
+    double maxSpeed = 20.0;
 
     // Curvature-aware racing speed planner
     bool enableCurvatureSpeedPlanner = true;
@@ -45,6 +45,7 @@ struct MPCConfig {
     double headingWeight = 5.0;
     double speedWeight = 2.0;
     double steeringWeight = 0.1;
-    double steeringSmoothnessWeight = 15.0;
+    double steeringSmoothnessWeight = 20.0;
+    double steeringSecondDifferenceWeight = 0.0;
     double accelerationWeight = 0.1;
 };
