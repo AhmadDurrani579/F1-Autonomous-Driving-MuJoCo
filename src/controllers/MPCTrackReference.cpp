@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -107,7 +108,8 @@ MPCTrackReference::MPCTrackReference(
 std::vector<MPCReference> MPCTrackReference::generate(
     const BicycleState& currentState,
     const MPCConfig& config,
-    double targetSpeed
+    double targetSpeed,
+    double diagnosticTime
 ) const {
     if (config.horizon <= 0 ||
         !std::isfinite(config.dt) ||
@@ -137,6 +139,7 @@ std::vector<MPCReference> MPCTrackReference::generate(
 
     // Find the nearest projection onto the closed track.
     double nearestS = 0.0;
+    std::size_t nearestSegment = 0;
     double bestDistanceSquared =
         std::numeric_limits<double>::infinity();
 
@@ -176,6 +179,7 @@ std::vector<MPCReference> MPCTrackReference::generate(
                 (next == 0) ? trackLength_ : b.s;
 
             nearestS = a.s + t * (endS - a.s);
+            nearestSegment = i;
         }
     }
 
@@ -185,15 +189,138 @@ std::vector<MPCReference> MPCTrackReference::generate(
         );
     }
 
+    // Compute a speed envelope along the full closed track.  This remains
+    // deliberately conservative until vehicle tyre grip is measured.
+    std::vector<double> speedProfile(count, targetSpeed);
+    if (config.enableCurvatureSpeedPlanner) {
+        if (!(config.maxLateralAcceleration > 0.0) ||
+            !(config.maxPlannedAcceleration > 0.0) ||
+            !(config.maxPlannedDeceleration > 0.0) ||
+            !(config.curvatureEpsilon > 0.0)) {
+            throw std::invalid_argument("Invalid MPC speed planner settings");
+        }
+
+        const auto wrapAngle = [](double a) {
+            return std::atan2(std::sin(a), std::cos(a));
+        };
+        std::vector<double> rawCurvature(count, 0.0);
+        std::vector<double> segmentDistance(count, 0.0);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t previous = (i + count - 1) % count;
+            const std::size_t next = (i + 1) % count;
+            const double dsPrev = (i == 0)
+                ? trackLength_ - waypoints_.back().s
+                : waypoints_[i].s - waypoints_[previous].s;
+            const double dsNext = (next == 0)
+                ? trackLength_ - waypoints_[i].s
+                : waypoints_[next].s - waypoints_[i].s;
+            if (!(dsPrev > 1e-9) || !(dsNext > 1e-9)) {
+                throw std::runtime_error("Degenerate MPC speed planner segment");
+            }
+            segmentDistance[i] = dsNext;
+            rawCurvature[i] = std::abs(wrapAngle(
+                waypoints_[next].heading - waypoints_[previous].heading
+            )) / (dsPrev + dsNext);
+        }
+
+        // Five-waypoint neighbourhood: conservatively account for sharp
+        // bends when curvature is distributed across waypoint samples.
+        for (std::size_t i = 0; i < count; ++i) {
+            double curvature = 0.0;
+            for (int offset = -2; offset <= 2; ++offset) {
+                const std::size_t j = static_cast<std::size_t>(
+                    (static_cast<long long>(i) +
+                     static_cast<long long>(count) + offset) %
+                    static_cast<long long>(count)
+                );
+                curvature = std::max(curvature, rawCurvature[j]);
+            }
+            speedProfile[i] = std::min(targetSpeed, std::sqrt(
+                config.maxLateralAcceleration /
+                std::max(curvature, config.curvatureEpsilon)
+            ));
+        }
+
+        // Closed-loop backward braking and forward acceleration feasibility.
+        // Multiple sweeps carry constraints across the start/finish seam.
+        for (int iteration = 0; iteration < 3; ++iteration) {
+            for (std::size_t j = count; j-- > 0;) {
+                const std::size_t next = (j + 1) % count;
+                const double allowable = std::sqrt(
+                    speedProfile[next] * speedProfile[next] +
+                    2.0 * config.maxPlannedDeceleration * segmentDistance[j]
+                );
+                speedProfile[j] = std::min(speedProfile[j], allowable);
+            }
+            for (std::size_t j = 0; j < count; ++j) {
+                const std::size_t previous = (j + count - 1) % count;
+                const double allowable = std::sqrt(
+                    speedProfile[previous] * speedProfile[previous] +
+                    2.0 * config.maxPlannedAcceleration * segmentDistance[previous]
+                );
+                speedProfile[j] = std::min(speedProfile[j], allowable);
+            }
+        }
+    }
+
+    // Interpolate the speed envelope at any distance on the closed track.
+    const auto plannedSpeedAt = [&](double distanceS) {
+        const double wrappedS = std::fmod(distanceS, trackLength_);
+        auto upper = std::upper_bound(
+            waypoints_.begin(), waypoints_.end(), wrappedS,
+            [](double s, const TrackWaypoint& point) { return s < point.s; }
+        );
+        const std::size_t index = (upper == waypoints_.begin()) ? 0
+            : static_cast<std::size_t>(upper - waypoints_.begin() - 1);
+        const std::size_t next = (index + 1) % count;
+        const double endS = (next == 0) ? trackLength_ : waypoints_[next].s;
+        const double length = endS - waypoints_[index].s;
+        const double fraction = length > 1e-12
+            ? std::clamp((wrappedS - waypoints_[index].s) / length, 0.0, 1.0)
+            : 0.0;
+        return speedProfile[index] +
+            fraction * (speedProfile[next] - speedProfile[index]);
+    };
+
+
     std::vector<MPCReference> references;
     references.reserve(config.horizon);
 
+    double futureS = nearestS;
+    double firstReferenceS = nearestS;
+
+    // Start reference progression from the actual vehicle speed.
+    double referenceVelocity = std::clamp(
+        currentState.speed,
+        0.0,
+        targetSpeed
+    );
+
     for (int k = 0; k < config.horizon; ++k) {
-        // Distance travelled along the racing line.
-        double referenceS = std::fmod(
-            nearestS + (k + 1) * targetSpeed * config.dt,
-            trackLength_
+
+        const double availableSpeed =
+            plannedSpeedAt(futureS);
+
+        // Respect the maximum planned acceleration.
+        const double nextReferenceVelocity = std::min(
+            availableSpeed,
+            referenceVelocity +
+                config.maxPlannedAcceleration * config.dt
         );
+
+        // Integrate reference distance using average speed.
+        futureS +=
+            0.5 * (referenceVelocity + nextReferenceVelocity)
+            * config.dt;
+
+        referenceVelocity = nextReferenceVelocity;
+
+        const double referenceS =
+            std::fmod(futureS, trackLength_);
+
+        if (k == 0) {
+            firstReferenceS = referenceS;
+        }
 
         // Find the segment containing referenceS.
         auto upper = std::upper_bound(
@@ -262,8 +389,53 @@ std::vector<MPCReference> MPCTrackReference::generate(
             rearX,
             rearY,
             std::atan2(std::sin(heading), std::cos(heading)),
-            targetSpeed
+            referenceVelocity
         });
+    }
+
+    // Read-only diagnostic for the problem corner.
+    // Only the actual MPC update supplies diagnosticTime.
+    if (diagnosticTime >= 12.5 &&
+        diagnosticTime <= 15.5 &&
+        !references.empty()) {
+
+        const auto& firstRef = references.front();
+        const auto& lastRef = references.back();
+
+        const double firstS = firstReferenceS;
+        
+        const auto& a = waypoints_[nearestSegment];
+
+        const auto& b =
+            waypoints_[(nearestSegment + 1) % waypoints_.size()];
+
+        const double chordHeading =
+            std::atan2(b.y - a.y, b.x - a.x);
+
+        const double headingMismatch =
+            std::atan2(
+                std::sin(firstRef.heading - chordHeading),
+                std::cos(firstRef.heading - chordHeading)
+            );
+
+        std::fprintf(
+            stderr,
+            "[MPC PATH GEOMETRY] "
+            "t=%.3f nearestS=%.4f segment=%zu "
+            "waypointA_heading=%.5f "
+            "waypointB_heading=%.5f "
+            "chord_heading=%.5f "
+            "first_ref_heading=%.5f "
+            "heading_mismatch=%.5f\n",
+            diagnosticTime,
+            nearestS,
+            nearestSegment,
+            a.heading,
+            b.heading,
+            chordHeading,
+            firstRef.heading,
+            headingMismatch
+        );
     }
 
     return references;

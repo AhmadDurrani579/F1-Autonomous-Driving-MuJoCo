@@ -1,5 +1,6 @@
 #include "MPCOptimizer.h"
 #include "MPCConstraints.h"
+#include "SteeringSecondOrder.h"
 
 #include <casadi/casadi.hpp>
 
@@ -32,7 +33,7 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
 
     // Parameters:
     // 4 initial state values + 4 values per reference.
-    MX P = MX::sym("P", 6 + 4 * N);
+    MX P = MX::sym("P", 7 + 4 * N);
 
     MX x = P(0);
     MX y = P(1);
@@ -40,16 +41,20 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
     MX v = P(3);
 
     MX physicalSteering = P(5 + 4 * N);
+    MX physicalSteeringRate = P(6 + 4 * N);
+    const SteeringSecondOrder dynamics(
+        config_.steeringNaturalFrequency,
+        config_.steeringDampingRatio,
+        config_.dt);
 
-    const double steeringAlpha =
-        1.0 - std::exp(
-            -config_.dt / config_.steeringResponseTime
-        );
 
     MX totalCost = 0;
 
     std::vector<MX> speedConstraints;
     speedConstraints.reserve(N);
+
+    std::vector<MX> steeringRateConstraints;
+    steeringRateConstraints.reserve(N);
 
     for (int k = 0; k < N; ++k) {
         MX steering = U(2 * k);
@@ -61,22 +66,34 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
 
         MX steeringChange = steering - priorSteering;
 
-        MX yawSteering =
-            config_.enableSteeringDynamics
-                ? physicalSteering
-                : steering;
+        MX yawSteering = steering;
+        MX nextPhysicalSteering = physicalSteering;
+        MX nextPhysicalSteeringRate = physicalSteeringRate;
+        if (config_.enableSteeringDynamics) {
+            // Exact zero-order-hold actuator propagation at the MPC interval.
+            dynamics.step(physicalSteering, physicalSteeringRate, steering,
+                          nextPhysicalSteering, nextPhysicalSteeringRate);
+            // Mean angle over the prediction interval, avoiding large errors
+            // from treating a fast actuator as fixed for the entire 0.1 s.
+            yawSteering = dynamics.meanAngle(
+                physicalSteering, physicalSteeringRate,
+                nextPhysicalSteering, nextPhysicalSteeringRate, steering);
+        }
 
-        // Predict next state with the bicycle model.
-        MX nextX =
-            x + v * cos(psi) * config_.dt;
-
-        MX nextY =
-            y + v * sin(psi) * config_.dt;
-
-        MX nextPsi =
-            psi +
+        // Midpoint integration (RK2) for bicycle kinematics.
+        MX deltaPsi =
             (v / config_.wheelbase) *
             tan(yawSteering) * config_.dt;
+
+        MX midpointPsi = psi + 0.5 * deltaPsi;
+
+        MX nextX =
+            x + v * cos(midpointPsi) * config_.dt;
+
+        MX nextY =
+            y + v * sin(midpointPsi) * config_.dt;
+
+        MX nextPsi = psi + deltaPsi;
 
         MX nextV =
             v + acceleration * config_.dt;
@@ -87,9 +104,8 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
         v = nextV;
 
         if (config_.enableSteeringDynamics) {
-            physicalSteering +=
-                steeringAlpha *
-                (steering - physicalSteering);
+            physicalSteering = nextPhysicalSteering;
+            physicalSteeringRate = nextPhysicalSteeringRate;
         }
 
         // Four reference values for this step.
@@ -129,6 +145,7 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
                   pow(steeringChange, 2);
 
         speedConstraints.push_back(v);
+        steeringRateConstraints.push_back(steeringChange);
     }
 
     MXDict problem;
@@ -136,7 +153,15 @@ MPCOptimizer::MPCOptimizer(const MPCConfig& config)
     problem["x"] = U;
     problem["p"] = P;
     problem["f"] = totalCost;
-    problem["g"] = vertcat(speedConstraints);
+    // Speed constraints followed by steering-rate constraints.
+    std::vector<MX> allConstraints = speedConstraints;
+    allConstraints.insert(
+        allConstraints.end(),
+        steeringRateConstraints.begin(),
+        steeringRateConstraints.end()
+    );
+
+    problem["g"] = vertcat(allConstraints);
 
     Dict options;
     options["ipopt.print_level"] = 0;
@@ -156,7 +181,8 @@ MPCResult MPCOptimizer::solve(
     const BicycleState& initialState,
     const std::vector<MPCReference>& references,
     double previousSteering,
-    double measuredSteering
+    double measuredSteering,
+    double measuredSteeringRate
 ) {
     MPCResult result;
 
@@ -164,6 +190,9 @@ MPCResult MPCOptimizer::solve(
 
     if (!std::isfinite(measuredSteering)) {
         measuredSteering = previousSteering;
+    }
+    if (!std::isfinite(measuredSteeringRate)) {
+        measuredSteeringRate = 0.0;
     }
 
     if (!std::isfinite(previousSteering)) {
@@ -201,7 +230,7 @@ MPCResult MPCOptimizer::solve(
 
         // Current vehicle state + reference trajectory.
         std::vector<double> parameters;
-        parameters.reserve(6 + 4 * N);
+        parameters.reserve(7 + 4 * N);
 
         parameters.push_back(initialState.x);
         parameters.push_back(initialState.y);
@@ -218,6 +247,7 @@ MPCResult MPCOptimizer::solve(
         // Previous applied steering for smoothness cost.
         parameters.push_back(previousSteering);
         parameters.push_back(measuredSteering);
+        parameters.push_back(measuredSteeringRate);
 
         // Bounds on steering and acceleration.
         std::vector<double> lowerControls(2 * N);
@@ -262,10 +292,22 @@ MPCResult MPCOptimizer::solve(
         arguments["lbx"] = DM(lowerControls);
         arguments["ubx"] = DM(upperControls);
 
-        arguments["lbg"] = DM::zeros(N, 1);
+        // Enforce maximum steering change at every MPC step.
+        const double maxSteeringStep =
+            config_.maxSteeringRate * config_.dt;
 
-        arguments["ubg"] =
-            DM::ones(N, 1) * config_.maxSpeed;
+        std::vector<double> lowerConstraints(2 * N, 0.0);
+        std::vector<double> upperConstraints(
+            2 * N, config_.maxSpeed
+        );
+
+        for (int k = 0; k < N; ++k) {
+            lowerConstraints[N + k] = -maxSteeringStep;
+            upperConstraints[N + k] = maxSteeringStep;
+        }
+
+        arguments["lbg"] = DM(lowerConstraints);
+        arguments["ubg"] = DM(upperConstraints);
 
         // Reuse the solver created in the constructor.
         DMDict solution = solver_(arguments);
@@ -284,11 +326,12 @@ MPCResult MPCOptimizer::solve(
         BicycleState state = initialState;
 
         double predictedSteering = measuredSteering;
-
-        const double steeringAlpha =
-            1.0 - std::exp(
-                -config_.dt / config_.steeringResponseTime
-            );
+        double predictedSteeringRate = measuredSteeringRate;
+        // Same exact-discrete model as the CasADi optimisation objective.
+        const SteeringSecondOrder dynamics(
+            config_.steeringNaturalFrequency,
+            config_.steeringDampingRatio,
+            config_.dt);
 
         result.predictedStates.reserve(N);
         result.predictedControls.reserve(N);
@@ -312,8 +355,15 @@ MPCResult MPCOptimizer::solve(
             BicycleControl physicalControl = control;
 
             if (config_.enableSteeringDynamics) {
-                physicalControl.steering =
-                    predictedSteering;
+                double nextAngle = 0.0;
+                double nextRate = 0.0;
+                dynamics.step(predictedSteering, predictedSteeringRate,
+                              control.steering, nextAngle, nextRate);
+                physicalControl.steering = dynamics.meanAngle(
+                    predictedSteering, predictedSteeringRate,
+                    nextAngle, nextRate, control.steering);
+                predictedSteering = nextAngle;
+                predictedSteeringRate = nextRate;
             }
 
             state = model.predict(
@@ -321,12 +371,6 @@ MPCResult MPCOptimizer::solve(
                 physicalControl,
                 config_.dt
             );
-
-            if (config_.enableSteeringDynamics) {
-                predictedSteering +=
-                    steeringAlpha *
-                    (control.steering - predictedSteering);
-            }
 
             result.predictedStates.push_back(state);
 

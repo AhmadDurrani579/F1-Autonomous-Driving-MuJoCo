@@ -21,6 +21,8 @@ public:
         const VehicleState& state,
         double simulationTime,
         double measuredSteering =
+            std::numeric_limits<double>::quiet_NaN(),
+        double measuredSteeringRate =
             std::numeric_limits<double>::quiet_NaN()
     );
 
@@ -68,9 +70,16 @@ private:
     BicycleControl latestControl_{0.0, 0.0};
 
     double measuredSteering_ = 0.0;
+    double measuredSteeringRate_ = 0.0;
     bool hasMeasuredSteering_ = false;
 
     bool hasValidControl_ = false;
+
+    // Diagnostic-only one-step actuator prediction.
+    bool steeringPredictionPending_ = false;
+    double predictedSteering_ = 0.0;
+    double predictedSteeringRate_ = 0.0;
+    double predictionStartTime_ = 0.0;
 
     double lastSolveTime_ =
         -std::numeric_limits<double>::infinity();
