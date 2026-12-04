@@ -1,3 +1,4 @@
+
 #include "KinematicBicycleModel.h"
 
 #include <cmath>
@@ -21,20 +22,30 @@ BicycleState KinematicBicycleModel::predict(
 
     BicycleState next;
 
-    // Equation 1: Predict X position
+    // Midpoint integration (RK2) experiment.
+    // Keep steering, acceleration and vehicle parameters unchanged.
+
+    // 1. Calculate heading change over the time step.
+    const double deltaPsi =
+        (state.speed / wheelbase_) *
+        std::tan(control.steering) * dt;
+
+    // 2. Estimate heading halfway through the time step.
+    const double midpointPsi =
+        state.heading + 0.5 * deltaPsi;
+
+    // 3. Predict X using midpoint heading.
     next.x = state.x
-           + state.speed * std::cos(state.heading) * dt;
+           + state.speed * std::cos(midpointPsi) * dt;
 
-    // Equation 2: Predict Y position
+    // 4. Predict Y using midpoint heading.
     next.y = state.y
-           + state.speed * std::sin(state.heading) * dt;
+           + state.speed * std::sin(midpointPsi) * dt;
 
-    // Equation 3: Predict heading (yaw)
-    next.heading = state.heading
-                 + (state.speed / wheelbase_)
-                 * std::tan(control.steering) * dt;
+    // 5. Predict heading.
+    next.heading = state.heading + deltaPsi;
 
-    // Equation 4: Predict speed
+    // 6. Predict speed (unchanged).
     next.speed = state.speed + control.acceleration * dt;
 
     return next;

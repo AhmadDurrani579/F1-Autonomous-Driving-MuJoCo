@@ -30,3 +30,22 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+
+# Dynamic MPC generated files
+/build-*/
+/.venv*/
+/logs/
+/steering_100hz_*.csv
+
+# Experimental source backups
+*.bak
+*.backup
+*.baseline
+*.before_*
+
+
+# Local experimental outputs
+/diagnostics/
+/benchmarks/
+*.filtered_backup

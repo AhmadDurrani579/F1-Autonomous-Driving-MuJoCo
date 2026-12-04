@@ -12,6 +12,7 @@ list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew")
 # MuJoCo framework
 set(MUJOCO_FRAMEWORK
     "$ENV{HOME}/Library/Frameworks/mujoco.framework"
+    CACHE PATH "Path to MuJoCo framework"
 )
 
 if(NOT EXISTS "${MUJOCO_FRAMEWORK}/Headers/mujoco.h")
@@ -70,7 +71,10 @@ set_target_properties(f1_model_validation PROPERTIES
 # CasADi + IPOPT integration for MPC validation
 # --------------------------------------------------
 
-set(CASADI_ROOT "$ENV{HOME}/projects/casadi-install")
+set(CASADI_ROOT
+    "$ENV{HOME}/projects/casadi-install"
+    CACHE PATH "Path to CasADi installation"
+)
 
 if(NOT EXISTS "${CASADI_ROOT}/include/casadi/casadi.hpp")
     message(FATAL_ERROR "CasADi C++ header not found")
@@ -99,5 +103,174 @@ target_link_libraries(f1_mpc_validation PRIVATE
 )
 
 set_target_properties(f1_mpc_validation PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+
+# --------------------------------------------------
+# Standalone Dynamic MPC validation
+# --------------------------------------------------
+add_executable(f1_dynamic_mpc_validation
+    tests/test_dynamic_mpc.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_validation PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_validation PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_validation PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+# --------------------------------------------------
+# Dynamic MPC cornering and performance validation
+# --------------------------------------------------
+add_executable(f1_dynamic_mpc_cornering
+    tests/test_dynamic_mpc_cornering.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_cornering PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_cornering PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_cornering PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+
+# --------------------------------------------------
+# Dynamic MPC 10-step horizon benchmark
+# --------------------------------------------------
+add_executable(f1_dynamic_mpc_h10
+    tests/test_dynamic_mpc_cornering_h10.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_h10 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_h10 PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_h10 PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+
+# Dynamic MPC 15 m/s cornering benchmark
+add_executable(f1_dynamic_mpc_15ms
+    tests/test_dynamic_mpc_15ms.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_15ms PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_15ms PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_15ms PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+add_executable(f1_dynamic_mpc_20ms
+    tests/test_dynamic_mpc_20ms.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_20ms PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_20ms PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_20ms PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+add_executable(f1_dynamic_mpc_28ms
+    tests/test_dynamic_mpc_28ms.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_28ms PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_28ms PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_28ms PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+
+# Dynamic MPC 40 m/s standalone benchmark
+add_executable(f1_dynamic_mpc_40ms
+    tests/test_dynamic_mpc_40ms.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_40ms PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_40ms PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_40ms PROPERTIES
+    BUILD_RPATH "${CASADI_ROOT}/lib"
+)
+
+
+# Dynamic MPC 40 m/s actuator-consistent benchmark
+add_executable(f1_dynamic_mpc_40ms_actuator
+    tests/test_dynamic_mpc_40ms_actuator.cpp
+    src/controllers/DynamicMPCOptimizer.cpp
+    src/models/DynamicBicycleModel.cpp
+)
+
+target_include_directories(f1_dynamic_mpc_40ms_actuator PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CASADI_ROOT}/include"
+)
+
+target_link_libraries(f1_dynamic_mpc_40ms_actuator PRIVATE
+    "${CASADI_LIBRARY}"
+)
+
+set_target_properties(f1_dynamic_mpc_40ms_actuator PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )

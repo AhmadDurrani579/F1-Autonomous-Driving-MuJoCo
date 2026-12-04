@@ -27,8 +27,10 @@ public:
         const BicycleState& initialState,
         const std::vector<MPCReference>& references,
         double previousSteering = 0.0,
-          double measuredSteering =
-              std::numeric_limits<double>::quiet_NaN()
+        double measuredSteering =
+              std::numeric_limits<double>::quiet_NaN(),
+        double measuredSteeringRate =
+            std::numeric_limits<double>::quiet_NaN()
     );
 
 private:

@@ -18,7 +18,8 @@ public:
     std::vector<MPCReference> generate(
         const BicycleState& currentState,
         const MPCConfig& config,
-        double targetSpeed = 2.0
+        double targetSpeed = 2.0,
+        double diagnosticTime = -1.0
     ) const;
 
     std::size_t waypointCount() const {

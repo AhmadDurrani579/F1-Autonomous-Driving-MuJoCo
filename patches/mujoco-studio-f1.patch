@@ -1,0 +1,78 @@
+diff --git a/studio/CMakeLists.txt b/studio/CMakeLists.txt
+index 838621f..657d403 100644
+--- a/studio/CMakeLists.txt
++++ b/studio/CMakeLists.txt
+@@ -79,6 +79,8 @@ if(NOT WIN32)
+   target_sources(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+       PRIVATE
+           ux/object_launcher_plugin.cc
++        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src/integration/F1StudioPlugin.cpp"
++        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src/controllers/PurePursuit.cpp"
+   )
+ endif()
+ 
+@@ -122,6 +124,12 @@ target_link_libraries(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
+     SDL2::SDL2-static
+ )
+ 
++
++target_include_directories(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
++    PRIVATE
++        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo/src"
++)
++
+ add_library(mujoco::platform ALIAS ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME})
+ 
+ if(NOT TARGET mujoco_studio_assets)
+@@ -322,3 +330,51 @@ if(EMSCRIPTEN)
+         -g
+     )
+ endif()
++
++
++# F1_MPC_STUDIO_INTEGRATION_BEGIN
++# Native C++ MPC integration for MuJoCo Studio.
++if(APPLE)
++    set(F1_PROJECT_ROOT
++        "${CMAKE_SOURCE_DIR}/../F1-MuJoCo"
++    )
++
++    set(F1_CASADI_ROOT
++        "$ENV{HOME}/projects/casadi-install"
++    )
++
++    find_library(F1_CASADI_LIBRARY
++        NAMES casadi
++        PATHS "${F1_CASADI_ROOT}/lib"
++        NO_DEFAULT_PATH
++        REQUIRED
++    )
++
++    target_sources(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME} PRIVATE
++        "${F1_PROJECT_ROOT}/src/controllers/MPCController.cpp"
++        "${F1_PROJECT_ROOT}/src/controllers/MPCOptimizer.cpp"
++        "${F1_PROJECT_ROOT}/src/controllers/MPCTrackReference.cpp"
++        "${F1_PROJECT_ROOT}/src/models/KinematicBicycleModel.cpp"
++        "${F1_PROJECT_ROOT}/src/controllers/DynamicMPCController.cpp"
++        "${F1_PROJECT_ROOT}/src/controllers/DynamicMPCOptimizer.cpp"
++        "${F1_PROJECT_ROOT}/src/models/DynamicBicycleModel.cpp"
++    )
++
++    target_include_directories(
++        ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
++        SYSTEM PRIVATE
++        "${F1_CASADI_ROOT}/include"
++    )
++
++    target_link_libraries(
++        ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
++        "${F1_CASADI_LIBRARY}"
++    )
++
++    set_property(
++        TARGET ${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
++        APPEND PROPERTY BUILD_RPATH
++        "${F1_CASADI_ROOT}/lib"
++    )
++endif()
++# F1_MPC_STUDIO_INTEGRATION_END
