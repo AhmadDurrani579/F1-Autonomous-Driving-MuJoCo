@@ -1,0 +1,17 @@
+V4 OFFLINE GEOMETRY CANDIDATE - NOT YET APPROVED FOR MPC TEST
+
+V3 source: custom_waypoints_corner_v3_candidate.csv
+V4 output: custom_waypoints_corner_v4_candidate.csv
+Road: road.obj from f1_track_geometry.zip
+V4 smoothing: periodic gaussian XY 1.5m sigma on the whole 635m loop; avoids artificial blending spikes.
+V3 unchanged. MPC unchanged.
+Road width: min=12.999999 max=13.000001 m
+Road polygon valid: True
+Max V3 to V4 displacement: 0.095394 m
+Max abs curvature V3/V4: 0.090955 / 0.083207 1/m
+Max abs curvature gradient V3/V4: 0.020817 / 0.009695 1/m²
+Approx car rectangle footprint outside road, V3/V4 (0.5m samples): 12 / 13
+First offending V4 distances: [np.float64(0.0), np.float64(0.5), np.float64(1.0), np.float64(1.5), np.float64(2.0), np.float64(631.0), np.float64(631.5), np.float64(632.0), np.float64(632.5), np.float64(633.5), np.float64(634.0), np.float64(634.5), np.float64(635.0)]
+Approx min car-corner to side-edge (not seam): V3=4.2372 V4=5.3722m
+Important: polygon and car rectangle assumptions do not prove dynamic corner clearance.
+Important: model mesh transformations/collisions should be verified; simulator test blocked if V4 footprint outside seam.

@@ -25,13 +25,13 @@ struct MPCConfig {
     double maxAcceleration = 2.0;
 
     // Initial speed limit (m/s)
-    double maxSpeed = 20.0;
+    double maxSpeed = 30.0;
 
     // Curvature-aware racing speed planner
     bool enableCurvatureSpeedPlanner = true;
 
     // Initial conservative test value, not a measured tyre-grip limit
-    double maxLateralAcceleration = 5.0;  // m/s²
+    double maxLateralAcceleration = 6.0;  // m/s²
 
     // Planner acceleration and braking limits
     double maxPlannedAcceleration = 2.0;   // m/s²

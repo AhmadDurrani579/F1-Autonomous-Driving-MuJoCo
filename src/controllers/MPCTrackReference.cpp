@@ -142,6 +142,10 @@ std::vector<MPCReference> MPCTrackReference::generate(
     std::size_t nearestSegment = 0;
     double bestDistanceSquared =
         std::numeric_limits<double>::infinity();
+    
+    double nearestProjectedX = 0.0;
+    double nearestProjectedY = 0.0;
+    double nearestTangentHeading = 0.0;
 
     const std::size_t count = waypoints_.size();
 
@@ -174,6 +178,9 @@ std::vector<MPCReference> MPCTrackReference::generate(
 
         if (distanceSquared < bestDistanceSquared) {
             bestDistanceSquared = distanceSquared;
+            nearestProjectedX = projectedX;
+            nearestProjectedY = projectedY;
+            nearestTangentHeading = std::atan2(dy, dx);
 
             const double endS =
                 (next == 0) ? trackLength_ : b.s;
@@ -186,6 +193,36 @@ std::vector<MPCReference> MPCTrackReference::generate(
     if (!std::isfinite(bestDistanceSquared)) {
         throw std::runtime_error(
             "No valid MPC track segment"
+        );
+    }
+
+    // Diagnostic-only: signed vehicle tracking errors.
+    // Positive CTE means vehicle is left of track travel direction.
+    // Negative CTE means vehicle is right of track travel direction.
+    if (diagnosticTime >= 0.0) {
+        const double tangentX = std::cos(nearestTangentHeading);
+        const double tangentY = std::sin(nearestTangentHeading);
+
+        const double errorX = chassisX - nearestProjectedX;
+        const double errorY = chassisY - nearestProjectedY;
+
+        const double signedCTE =
+            tangentX * errorY - tangentY * errorX;
+
+        const double signedHeadingError = std::atan2(
+            std::sin(currentState.heading - nearestTangentHeading),
+            std::cos(currentState.heading - nearestTangentHeading)
+        );
+
+        std::printf(
+            "[MPC SIGNED TRACKING] t=%.3f "
+            "nearest_s_m=%.4f "
+            "signed_cte_m=%.6f "
+            "signed_heading_error_rad=%.6f\n",
+            diagnosticTime,
+            nearestS,
+            signedCTE,
+            signedHeadingError
         );
     }
 
@@ -264,6 +301,21 @@ std::vector<MPCReference> MPCTrackReference::generate(
     }
 
     // Interpolate the speed envelope at any distance on the closed track.
+    const auto [minIt, maxIt] =
+    std::minmax_element(speedProfile.begin(), speedProfile.end());
+
+    static int diagnosticCount = 0;
+
+    if (diagnosticCount++ < 3) {
+        std::printf(
+            "[MPC SPEED PROFILE] configured_max=%.3f "
+            "profile_min=%.3f profile_max=%.3f\n",
+            config.maxSpeed,
+            *minIt,
+            *maxIt
+        );
+        
+    }
     const auto plannedSpeedAt = [&](double distanceS) {
         const double wrappedS = std::fmod(distanceS, trackLength_);
         auto upper = std::upper_bound(

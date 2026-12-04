@@ -7,6 +7,7 @@ struct BicycleState {
     double speed = 0.0;    // metres per second
 };
 
+
 struct BicycleControl {
     double steering = 0.0;      // radians
     double acceleration = 0.0;  // metres per second squared

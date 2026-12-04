@@ -3,6 +3,8 @@
 #include <atomic>
 #include "controllers/PurePursuit.h"
 #include "controllers/MPCController.h"
+#include "controllers/DynamicMPCController.h"
+#include <mutex>
 #include "models/LongitudinalControlAdapter.h"
 #include "controllers/ControllerManager.h"
 #include "telemetry/LapTracker.h"
@@ -41,7 +43,20 @@ struct F1RacingPlugin {
     int frontRightCollisionGeomId = -1;
     int motorRL = -1;
     int motorRR = -1;
+    // DYNAMIC_MPC_INTEGRATION_INSTALLED
+    std::mutex controllerMutex;
     ControllerManager controllerManager;
+
+    PurePursuit* startupController = nullptr;
+
+    bool dynamicEngaged = false;
+    bool dynamicFault = false;
+    bool dynamicWasActive = false;
+
+    double lastDynamicTime = -1.0;
+
+    static constexpr double dynamicEntrySpeed = 3.5;
+    static constexpr double dynamicExitSpeed = 3.2;
     std::unique_ptr<LapTracker> lapTracker;
     double currentSpeed = 0.0;
     double currentCTE = 0.0;
@@ -389,6 +404,7 @@ struct F1RacingPlugin {
     }
 
     void OnModelLoaded(const mjModel* model) {
+        std::lock_guard<std::mutex> lock(controllerMutex);
         chassisId = mj_name2id(
             model, mjOBJ_BODY, "chassis"
         );
@@ -399,6 +415,12 @@ struct F1RacingPlugin {
         ResetSteeringCsv();
         steeringCaptureKind = -1;
         ResetStepCsv();
+        startupController = nullptr;
+        dynamicEngaged = false;
+        dynamicFault = false;
+        dynamicWasActive = false;
+        lastDynamicTime = -1.0;
+
         controllerManager.clear();
         lapTracker.reset();
 
@@ -456,14 +478,17 @@ struct F1RacingPlugin {
         steerFRDofAdr = model->jnt_dofadr[rightJointId];
 
 
-        controllerManager.addNamed(std::make_unique<PurePursuit>(
-            "/Users/ahmad/projects/F1-MuJoCo/tracks/custom_waypoints.csv"
-        ));
+        auto purePursuit = std::make_unique<PurePursuit>(
+            "tracks/custom_waypoints.csv"
+        );
+
+        startupController = purePursuit.get();
+        controllerManager.addNamed(std::move(purePursuit));
 
         // Register MPC with the curvature-regularised racing line.
         try {
             controllerManager.addNamed(std::make_unique<MPCController>(
-                "/Users/ahmad/projects/F1-MuJoCo/tracks/custom_waypoints_corner_v4_candidate.csv"
+                "tracks/custom_waypoints_corner_v4_candidate.csv"
             ));
         } catch (const std::exception& error) {
             std::fprintf(
@@ -473,8 +498,27 @@ struct F1RacingPlugin {
             );
         }
 
+        try {
+            controllerManager.addNamed(
+                std::make_unique<DynamicMPCController>(
+                    "tracks/custom_waypoints_corner_v4_candidate.csv"
+                )
+            );
+
+            std::printf(
+                "[F1 Racing] Dynamic MPC registered\\n"
+            );
+
+        } catch (const std::exception& error) {
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Dynamic MPC registration failed: %s\\n",
+                error.what()
+            );
+        }
+
         lapTracker = std::make_unique<LapTracker>(
-            "/Users/ahmad/projects/F1-MuJoCo/tracks/custom_waypoints.csv"
+            "tracks/custom_waypoints.csv"
         );
 
         modelReady = true;
@@ -493,9 +537,24 @@ struct F1RacingPlugin {
     }
 
     void PreStep(const mjModel* model, mjData* data) {
+        std::lock_guard<std::mutex> lock(controllerMutex);
         if (!modelReady) return;
 
         if (!autonomousMode.load()) {
+
+            if (dynamicWasActive) {
+                if (auto* dynamic =
+                    dynamic_cast<DynamicMPCController*>(
+                        controllerManager.active())) {
+                    dynamic->reset();
+                }
+
+                dynamicWasActive = false;
+                dynamicEngaged = false;
+                dynamicFault = false;
+                lastDynamicTime = -1.0;
+            }
+
             double steering = manualSteering.load();
             double torque = manualTorque.load();
 
@@ -529,9 +588,193 @@ struct F1RacingPlugin {
         state.heading = std::atan2(rotation[3], rotation[0]);
         state.speed = std::hypot(velocity[0], velocity[1]);
 
+        // Diagnostic only: compare horizontal speed with forward speed.
+        const double speedMagnitude =
+            std::hypot(velocity[0], velocity[1]);
+
+        const double forwardSpeed =
+            velocity[0] * std::cos(state.heading) +
+            velocity[1] * std::sin(state.heading);
+
+        if (static_cast<int>(data->time * 10.0) !=
+            static_cast<int>((data->time - model->opt.timestep) * 10.0)) {
+            std::printf(
+                "[MPC SPEED MODEL] t=%.3f "
+                "speed_magnitude=%.6f "
+                "forward_speed=%.6f "
+                "difference=%.6f\n",
+                static_cast<double>(data->time),
+                speedMagnitude,
+                forwardSpeed,
+                speedMagnitude - forwardSpeed
+            );
+        }
+
         // ==========================================
         // MPC control: steering + optimised acceleration
         // ==========================================
+        // Dynamic MPC: independent controller branch.
+        if (auto* dynamic =
+                dynamic_cast<DynamicMPCController*>(controller)) {
+
+            if (!dynamicWasActive ||
+                data->time < lastDynamicTime) {
+
+                dynamic->reset();
+                dynamicEngaged = false;
+                dynamicFault = false;
+            }
+
+            dynamicWasActive = true;
+            lastDynamicTime = data->time;
+
+            const double c = std::cos(state.heading);
+            const double s = std::sin(state.heading);
+
+            DynamicBicycleState dynamicState;
+
+            // Initial planar chassis-centred convention.
+            dynamicState.x = state.x;
+            dynamicState.y = state.y;
+            dynamicState.heading = state.heading;
+
+            dynamicState.vx =
+                velocity[0] * c + velocity[1] * s;
+
+            dynamicState.vy =
+                -velocity[0] * s + velocity[1] * c;
+
+            dynamicState.yawRate =
+                data->qvel[chassisDofAdr + 5];
+
+            const double previousSteering = 0.5 * (
+                data->ctrl[steeringFL] +
+                data->ctrl[steeringFR]
+            );
+
+            const double actualSteering = 0.5 * (
+                data->qpos[steerFLQposAdr] +
+                data->qpos[steerFRQposAdr]
+            );
+
+            const double actualSteeringRate = 0.5 * (
+                data->qvel[steerFLDofAdr] +
+                data->qvel[steerFRDofAdr]
+            );
+
+            static const LongitudinalControlAdapter torqueAdapter;
+
+            double steering = previousSteering;
+            double acceleration = 0.0;
+
+            // Hysteresis avoids rapid switching near the threshold.
+            if (!dynamicFault &&
+                dynamicEngaged &&
+                dynamicState.vx < dynamicExitSpeed) {
+
+                dynamicEngaged = false;
+                dynamic->reset();
+
+                std::printf(
+                    "[DYNAMIC MPC] Low-speed startup resumed\n"
+                );
+            }
+
+            if (!dynamicFault &&
+                !dynamicEngaged &&
+                dynamicState.vx >= dynamicEntrySpeed) {
+
+                dynamicEngaged = true;
+                dynamic->reset();
+
+                std::printf(
+                    "[DYNAMIC MPC] ENGAGED vx=%.3f\n",
+                    dynamicState.vx
+                );
+            }
+
+            if (dynamicFault) {
+
+                // Latched failure: request deceleration.
+                acceleration = state.speed > 0.2 ? -2.0 : 0.0;
+
+            } else if (!dynamicEngaged) {
+
+                // Startup assistance only.
+                if (startupController) {
+                    steering =
+                        startupController->computeSteering(state);
+                }
+
+                // Limit startup steering changes.
+                const double maxDelta =
+                    0.5 * model->opt.timestep;
+
+                steering = std::clamp(
+                    steering,
+                    previousSteering - maxDelta,
+                    previousSteering + maxDelta
+                );
+
+                acceleration = std::clamp(
+                    dynamicEntrySpeed + 0.3 - dynamicState.vx,
+                    0.0,
+                    1.0
+                );
+
+            } else {
+
+                dynamic->update(
+                    dynamicState,
+                    data->time,
+                    previousSteering,
+                    actualSteering,
+                    actualSteeringRate
+                );
+
+                if (dynamic->hasValidControl() &&
+                    dynamic->lastSolveMs() <= 100.0) {
+
+                    const auto command =
+                        dynamic->latestControl();
+
+                    steering = command.steering;
+                    acceleration = command.acceleration;
+
+                } else {
+
+                    dynamicFault = true;
+
+                    acceleration =
+                        state.speed > 0.2 ? -2.0 : 0.0;
+
+                    std::fprintf(
+                        stderr,
+                        "[DYNAMIC MPC] FAULT: invalid or late control\n"
+                    );
+                }
+            }
+
+            steering = std::clamp(
+                steering, -0.4, 0.4
+            );
+
+            const double rearTorque =
+                torqueAdapter.toTorque(acceleration);
+
+            data->ctrl[steeringFL] = steering;
+            data->ctrl[steeringFR] = steering;
+
+            data->ctrl[motorRL] = rearTorque;
+            data->ctrl[motorRR] = rearTorque;
+
+            return;
+        }
+
+        dynamicWasActive = false;
+        dynamicEngaged = false;
+        dynamicFault = false;
+
         if (auto* mpc = dynamic_cast<MPCController*>(controller)) {
 
             // Read physical steering angles from MuJoCo.
@@ -601,6 +844,7 @@ struct F1RacingPlugin {
     }
 
     void PostStep(const mjModel* model, mjData* data) {
+        std::lock_guard<std::mutex> lock(controllerMutex);
         if (!modelReady) return;
 
         // Rewinding/restarting simulation time starts a fresh CSV capture.
@@ -651,6 +895,80 @@ struct F1RacingPlugin {
             : 0.0;
         simulationTime = data->time;
 
+        // ======================================================
+        // F1 VEHICLE DYNAMICS DIAGNOSTICS — OBSERVATION ONLY
+        // ======================================================
+
+        {
+            static std::ofstream dynamicsCsv;
+            static double previousTime = -1.0;
+            static double previousLateralSpeed = 0.0;
+
+            const bool capture =
+                autonomousMode.load() &&
+                dynamic_cast<const MPCController*>(controller) != nullptr;
+
+            if (!capture || (previousTime >= 0.0 &&
+                            data->time < previousTime)) {
+                if (dynamicsCsv.is_open()) {
+                    dynamicsCsv.close();
+                }
+                previousTime = -1.0;
+            }
+
+            if (capture) {
+                if (!dynamicsCsv.is_open()) {
+                    dynamicsCsv.open("f1_vehicle_dynamics_100hz.csv",
+                                    std::ios::trunc);
+
+                    if (dynamicsCsv.is_open()) {
+                        dynamicsCsv
+                            << "time_s,speed_mps,forward_mps,lateral_mps,"
+                            << "yaw_rate_rad_s,lateral_accel_mps2,"
+                            << "sideslip_deg,cte_m\n";
+                    }
+                }
+
+                const double c = std::cos(state.heading);
+                const double s = std::sin(state.heading);
+
+                const double vx = velocity[0] * c + velocity[1] * s;
+                const double vy = -velocity[0] * s + velocity[1] * c;
+
+                const double yawRate =
+                    data->qvel[chassisDofAdr + 5];
+
+                const double dt =
+                    previousTime < 0.0 ? 0.0 : data->time - previousTime;
+
+                if (previousTime < 0.0 || dt >= 0.00999) {
+                    const double lateralAcceleration =
+                        dt > 0.0
+                            ? (vy - previousLateralSpeed) / dt
+                                + yawRate * vx
+                            : 0.0;
+
+                    const double sideslipDeg =
+                        std::atan2(vy, vx) * 180.0 / 3.141592653589793;
+
+                    if (dynamicsCsv.is_open() && dt > 0.0) {
+                        dynamicsCsv
+                            << data->time << ','
+                            << state.speed << ','
+                            << vx << ','
+                            << vy << ','
+                            << yawRate << ','
+                            << lateralAcceleration << ','
+                            << sideslipDeg << ','
+                            << currentCTE << '\n';
+                    }
+
+                    previousTime = data->time;
+                    previousLateralSpeed = vy;
+                }
+            }
+        }
+
         // Record either autonomous controller at 100 Hz when available.
         // Never change control outputs or vehicle physics here.
         int captureKind = -1;
@@ -659,6 +977,11 @@ struct F1RacingPlugin {
             if (dynamic_cast<const MPCController*>(controller)) {
                 captureKind = 0;
                 csvFilename = "steering_100hz_mpc.csv";
+            } else if (
+                dynamic_cast<const DynamicMPCController*>(controller)) {
+                captureKind = 2;
+                csvFilename = "steering_100hz_dynamic_mpc.csv";
+
             } else if (dynamic_cast<const PurePursuit*>(controller)) {
                 captureKind = 1;
                 csvFilename = "steering_100hz_pure_pursuit.csv";
@@ -836,6 +1159,7 @@ struct F1RacingPlugin {
     }
 
     void UpdateGui() {
+        std::lock_guard<std::mutex> lock(controllerMutex);
         bool autoEnabled = autonomousMode.load();
 
         if (ImGui::Checkbox("Autonomous Driving", &autoEnabled)) {
@@ -883,7 +1207,22 @@ struct F1RacingPlugin {
 
                     if (ImGui::Selectable(
                             controllerManager.name(i), selected)) {
-                        controllerManager.select(i);
+                        if (!autoEnabled &&
+                            currentSpeed < 0.36) {
+
+                            if (auto* dynamic =
+                                dynamic_cast<DynamicMPCController*>(
+                                    controllerManager.active())) {
+                                dynamic->reset();
+                            }
+
+                            controllerManager.select(i);
+
+                            dynamicWasActive = false;
+                            dynamicEngaged = false;
+                            dynamicFault = false;
+                            lastDynamicTime = -1.0;
+                        }
                     }
 
                     if (selected) {
@@ -925,6 +1264,87 @@ struct F1RacingPlugin {
             manualTorque.store(0.0);
         }
         ImGui::Separator();
+
+        ImGui::TextUnformatted(
+            "Switch controllers in MANUAL mode while stationary."
+        );
+
+        if (auto* dynamic =
+            dynamic_cast<DynamicMPCController*>(
+                controllerManager.active())) {
+
+            // DYNAMIC_MPC_SPEED_SLIDER_INSTALLED
+            ImGui::Separator();
+            ImGui::TextUnformatted("Dynamic MPC Speed Configuration");
+
+            static float requestedSpeed = 4.0f;
+
+            ImGui::SliderFloat(
+                "Target Speed (m/s)",
+                &requestedSpeed,
+                4.0f,
+                40.0f,
+                "%.1f"
+            );
+
+            const bool applyRequestedSpeed =
+                ImGui::IsItemDeactivatedAfterEdit();
+
+
+            ImGui::Text(
+                "Requested speed: %.1f km/h",
+                requestedSpeed * 3.6f
+            );
+
+            if (applyRequestedSpeed) {
+                dynamic->setTargetSpeed(
+                    static_cast<double>(requestedSpeed)
+                );
+
+                std::printf(
+                    "[DYNAMIC MPC] New target speed=%.2f m/s\n",
+                    dynamic->targetSpeed()
+                );
+            }
+
+            ImGui::Text(
+                "Applied target: %.2f m/s",
+                dynamic->targetSpeed()
+            );
+
+            ImGui::Separator();
+            ImGui::TextUnformatted("Dynamic MPC Performance");
+
+            ImGui::Text("Status: %s",
+                !autoEnabled ? "INACTIVE" :
+                dynamicFault ? "FAULT" :
+                dynamicEngaged ? "OPTIMIZING" : "STARTUP");
+
+            ImGui::Text("Target speed: %.2f m/s",
+                dynamic->targetSpeed());
+
+            ImGui::TextUnformatted("Horizon: 10 | Frequency: 10 Hz");
+
+            ImGui::Text("Last update: %.3f ms",
+                dynamic->lastSolveMs());
+
+            ImGui::Text("Average update: %.3f ms",
+                dynamic->averageSolveMs());
+
+            ImGui::Text("Maximum update: %.3f ms",
+                dynamic->maxSolveMs());
+
+            ImGui::Text("Optimizations: %zu",
+                dynamic->solveCount());
+
+            ImGui::Text("Failures: %zu",
+                dynamic->failureCount());
+
+            ImGui::Text("Deadline misses: %zu",
+                dynamic->deadlineMisses());
+
+            ImGui::Separator();
+        }
 
         ImGui::Text("Speed: %.2f km/h", currentSpeed);
         ImGui::Text("Cross-Track Error: %.3f m", currentCTE);

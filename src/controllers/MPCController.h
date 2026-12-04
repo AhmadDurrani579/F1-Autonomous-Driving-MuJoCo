@@ -58,7 +58,7 @@ public:
     ) const override;
 
     std::string name() const override {
-        return "MPC";
+        return "Kinematic MPC";
     }
 
 private:
