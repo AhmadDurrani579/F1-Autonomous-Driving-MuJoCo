@@ -115,6 +115,11 @@
       <geom name="f1color_chassis_000" type="mesh" mesh="f1color_chassis_000" contype="0" conaffinity="0" rgba="0.80000 0.80000 0.80000 1.00000" />
       <freejoint name="chassis_free" />
       <inertial pos="0 0 0.49" mass="700" diaginertia="500 1800 1900" />
+      <!-- IMU mounting site -->
+      <site name="imu_link"
+        pos="0 0 0.49"
+        size="0.015"
+        rgba="1 0.5 0 1" />
       <geom name="chassis_collision" type="box" pos="0 0 0.49" size="1.75 0.6 0.20" mass="0" contype="1" conaffinity="1" rgba="0 0 0 0" />
       <body name="FL_steer" pos="1.8 0.83 0.36">
         <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01" />
@@ -425,4 +430,10 @@
     <motor name="rear_drive_RL" joint="spin_RL" gear="1" ctrlrange="-500 500" ctrllimited="true" />
     <motor name="rear_drive_RR" joint="spin_RR" gear="1" ctrlrange="-500 500" ctrllimited="true" />
   </actuator>
+
+  <!-- IMU sensors -->
+  <sensor>
+    <accelerometer name="imu_accel" site="imu_link"/>
+    <gyro name="imu_gyro" site="imu_link"/>
+  </sensor>
 </mujoco>

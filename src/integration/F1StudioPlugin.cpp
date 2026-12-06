@@ -1,9 +1,14 @@
 #include "studio/ux/plugin.h"
 #include "imgui.h"
+#include "implot.h"
 #include <atomic>
 #include "controllers/PurePursuit.h"
 #include "controllers/MPCController.h"
 #include "controllers/DynamicMPCController.h"
+#include "sensors/SensorManager.h"
+#include "sensors/IMURecorder.h"
+#include "sensors/IMUHistoryBuffer.h"
+#include <chrono>
 #include <mutex>
 #include "models/LongitudinalControlAdapter.h"
 #include "controllers/ControllerManager.h"
@@ -46,6 +51,35 @@ struct F1RacingPlugin {
     // DYNAMIC_MPC_INTEGRATION_INSTALLED
     std::mutex controllerMutex;
     ControllerManager controllerManager;
+
+    // IMU sensor acquisition.
+    SensorManager sensorManager;
+
+    IMURecorder imuRecorder;
+
+    IMUHistoryBuffer imuHistory;
+
+    IMUHistoryBuffer::Snapshot imuPlotSnapshot;
+
+    GroundTruthData imuGroundTruth;
+
+    GroundTruthData latestIMUGroundTruth;
+
+    int chassisQposAdr = -1;
+    int rearLeftCollisionGeomId = -1;
+    int rearRightCollisionGeomId = -1;
+
+    bool imuRecordingError = false;
+
+    std::uint64_t imuRecordingSession = 0;
+
+    double imuRecordingStartTime = 0.0;
+
+    double imuStepTimestamp = -1.0;
+    double imuSampleInterval = 0.0;
+    double imuPreviousTimestamp = -1.0;
+    double imuLastLogTime = -1.0;
+    bool imuStepPending = false;
 
     PurePursuit* startupController = nullptr;
 
@@ -403,8 +437,236 @@ struct F1RacingPlugin {
         }
     }
 
+    bool StartIMURecording(double timestamp) {
+
+        imuRecorder.stop();
+
+        imuRecordingError = false;
+
+        const auto now =
+            std::chrono::system_clock::now()
+                .time_since_epoch();
+
+        const auto ticks =
+            std::chrono::duration_cast<
+                std::chrono::nanoseconds
+            >(now).count();
+
+        ++imuRecordingSession;
+
+        const std::string filename =
+            "logs/imu/imu_" +
+            std::to_string(ticks) +
+            "_" +
+            std::to_string(imuRecordingSession) +
+            ".csv";
+
+        if (!imuRecorder.start(filename)) {
+
+            imuRecordingError = true;
+
+            std::printf(
+                "[F1 IMU CSV] ERROR opening %s\\n",
+                filename.c_str()
+            );
+
+            return false;
+        }
+
+        imuRecordingStartTime = timestamp;
+
+        std::printf(
+            "[F1 IMU CSV] START file=%s rate=250Hz\\n",
+            filename.c_str()
+        );
+
+        return true;
+    }
+
+    void StopIMURecording() {
+
+        if (imuRecorder.isRecording()) {
+
+            std::printf(
+                "[F1 IMU CSV] STOP samples=%llu\\n",
+                static_cast<unsigned long long>(
+                    imuRecorder.recordedSamples())
+            );
+        }
+
+        imuRecorder.stop();
+    }
+
+    void CaptureIMUGroundTruth(
+        const mjModel* model,
+        const mjData* data)
+    {
+        imuGroundTruth = GroundTruthData{};
+
+        auto& gt = imuGroundTruth;
+        gt.timestamp = data->time;
+
+        if (!modelReady ||
+            chassisQposAdr < 0 ||
+            chassisDofAdr < 0 ||
+            steerFLQposAdr < 0 ||
+            steerFRQposAdr < 0 ||
+            chassisQposAdr + 7 > model->nq ||
+            chassisDofAdr + 6 > model->nv ||
+            steerFLQposAdr >= model->nq ||
+            steerFRQposAdr >= model->nq) {
+            return;
+        }
+
+        const mjtNum* q =
+            data->qpos + chassisQposAdr;
+
+        const mjtNum* v =
+            data->qvel + chassisDofAdr;
+
+        for (int i = 0; i < 7; ++i) {
+            if (!std::isfinite(q[i])) return;
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            if (!std::isfinite(v[i])) return;
+        }
+
+        gt.position = {q[0], q[1], q[2]};
+
+        // Quaternion to local-to-world rotation matrix.
+        mjtNum R[9];
+
+        mju_quat2Mat(R, q + 3);
+
+        gt.orientation = {
+            std::atan2(R[7], R[8]),
+            std::atan2(-R[6], std::hypot(R[7], R[8])),
+            std::atan2(R[3], R[0])
+        };
+
+        // World linear velocity -> body frame: R^T * v.
+        gt.linearVelocity = {
+            R[0]*v[0] + R[3]*v[1] + R[6]*v[2],
+            R[1]*v[0] + R[4]*v[1] + R[7]*v[2],
+            R[2]*v[0] + R[5]*v[1] + R[8]*v[2]
+        };
+
+        // Freejoint angular velocity is body-local.
+        gt.angularVelocity = {
+            v[3], v[4], v[5]
+        };
+
+        gt.steeringFL =
+            data->qpos[steerFLQposAdr];
+
+        gt.steeringFR =
+            data->qpos[steerFRQposAdr];
+
+        gt.stateValid =
+            std::isfinite(gt.steeringFL) &&
+            std::isfinite(gt.steeringFR);
+    }
+
+    void CaptureIMUWheelContacts(
+        const mjModel* model,
+        const mjData* data)
+    {
+        auto& gt = imuGroundTruth;
+
+        const int wheelIds[4] = {
+            frontLeftCollisionGeomId,
+            frontRightCollisionGeomId,
+            rearLeftCollisionGeomId,
+            rearRightCollisionGeomId
+        };
+
+        gt.wheels = {};
+        gt.contactsValid = false;
+
+        if (!modelReady ||
+            groundGeomId < 0 ||
+            groundGeomId >= model->ngeom) {
+            return;
+        }
+
+        for (int id : wheelIds) {
+            if (id < 0 || id >= model->ngeom) return;
+        }
+
+        // One pass over the solved contacts.
+        for (int i = 0; i < data->ncon; ++i) {
+
+            const mjContact& contact = data->contact[i];
+
+            int otherGeom = -1;
+
+            if (contact.geom[0] == groundGeomId) {
+                otherGeom = contact.geom[1];
+            } else if (contact.geom[1] == groundGeomId) {
+                otherGeom = contact.geom[0];
+            } else {
+                continue;
+            }
+
+            for (int w = 0; w < 4; ++w) {
+
+                if (otherGeom != wheelIds[w]) continue;
+
+                auto& stats = gt.wheels[w];
+
+                ++stats.detectedContacts;
+
+                if (contact.efc_address < 0) break;
+
+                mjtNum wrench[6] = {};
+
+                mj_contactForce(
+                    model, data, i, wrench
+                );
+
+                if (!std::isfinite(wrench[0]) ||
+                    !std::isfinite(wrench[1]) ||
+                    !std::isfinite(wrench[2])) {
+                    return;
+                }
+
+                ++stats.activeContacts;
+
+                stats.normalForce += wrench[0];
+
+                stats.tangentialForce +=
+                    std::hypot(wrench[1], wrench[2]);
+
+                break;
+            }
+        }
+
+        gt.contactsValid = true;
+    }
+
     void OnModelLoaded(const mjModel* model) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        imuStepTimestamp = -1.0;
+        imuSampleInterval = 0.0;
+        imuPreviousTimestamp = -1.0;
+        imuLastLogTime = -1.0;
+        imuStepPending = false;
+
+        StopIMURecording();
+
+        imuRecordingError = false;
+
+        imuRecordingStartTime = 0.0;
+
+        const bool imuReady = sensorManager.initialize(model);
+
+        std::printf(
+            "[F1 IMU] Initialization: %s, target_rate=%.1f Hz\n",
+            imuReady ? "SUCCESS" : "UNAVAILABLE",
+            sensorManager.imuFrequency()
+        );
         chassisId = mj_name2id(
             model, mjOBJ_BODY, "chassis"
         );
@@ -437,6 +699,19 @@ struct F1RacingPlugin {
         frontRightCollisionGeomId =
             mj_name2id(model, mjOBJ_GEOM, "FR_collision");
 
+        rearLeftCollisionGeomId =
+            mj_name2id(model, mjOBJ_GEOM, "RL_collision");
+
+        rearRightCollisionGeomId =
+            mj_name2id(model, mjOBJ_GEOM, "RR_collision");
+
+        chassisQposAdr = -1;
+        imuGroundTruth = GroundTruthData{};
+
+        latestIMUGroundTruth = GroundTruthData{};
+
+        imuHistory.clear();
+
         if (chassisId < 0) return;
 
         const int jointAdr = model->body_jntadr[chassisId];
@@ -445,6 +720,7 @@ struct F1RacingPlugin {
             model->jnt_type[jointAdr] != mjJNT_FREE) return;
 
         chassisDofAdr = model->jnt_dofadr[jointAdr];
+        chassisQposAdr = model->jnt_qposadr[jointAdr];
 
         steeringFL = mj_name2id(
             model, mjOBJ_ACTUATOR, "steering_FL"
@@ -538,6 +814,13 @@ struct F1RacingPlugin {
 
     void PreStep(const mjModel* model, mjData* data) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        // Sensors are computed before state integration.
+        imuStepTimestamp = data->time;
+        imuStepPending = true;
+
+        CaptureIMUGroundTruth(model, data);
+
         if (!modelReady) return;
 
         if (!autonomousMode.load()) {
@@ -845,6 +1128,124 @@ struct F1RacingPlugin {
 
     void PostStep(const mjModel* model, mjData* data) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        // IMU_RUNTIME_INTEGRATION
+
+        if (imuStepPending) {
+
+            imuStepPending = false;
+
+            const double expectedTime =
+                imuStepTimestamp + model->opt.timestep;
+
+            // Reject a discontinuous or automatically reset step.
+            if (std::abs(data->time - expectedTime) < 1e-8) {
+
+                if (sensorManager.update(data, imuStepTimestamp)) {
+
+                    const auto& imu = sensorManager.latestIMU();
+
+                    if (imu.sequence == 1 ||
+                        imu.timestamp < imuPreviousTimestamp) {
+
+                        imuSampleInterval = 0.0;
+                        imuPreviousTimestamp = -1.0;
+                        imuLastLogTime = -1.0;
+                    }
+
+                    if (imuPreviousTimestamp >= 0.0) {
+                        imuSampleInterval =
+                            imu.timestamp - imuPreviousTimestamp;
+                    }
+
+                    imuPreviousTimestamp = imu.timestamp;
+
+                    // IMU_CSV_RECORDING_INTEGRATED
+
+                    // Sequence restarts when simulation time resets.
+                    if (imu.sequence == 1) {
+
+                        StopIMURecording();
+
+                        StartIMURecording(imu.timestamp);
+                    }
+
+                    CaptureIMUWheelContacts(
+                        model, data
+                    );
+
+                    latestIMUGroundTruth =
+                        imuGroundTruth;
+
+                    imuHistory.push(
+                        imu, latestIMUGroundTruth
+                    );
+
+                    if (imuRecorder.isRecording()) {
+
+                        if (!imuRecorder.record(
+                                imu, imuGroundTruth)) {
+
+                            imuRecordingError = true;
+
+                            StopIMURecording();
+
+                            std::printf(
+                                "[F1 IMU CSV] WRITE ERROR\\n"
+                            );
+                        }
+                    }
+
+                    // Diagnostic output at 1 Hz simulation time.
+                    if (imuLastLogTime < 0.0 ||
+                        imu.timestamp - imuLastLogTime >= 1.0 - 1e-9) {
+
+                        const double measuredHz =
+                            imuSampleInterval > 0.0
+                                ? 1.0 / imuSampleInterval
+                                : 0.0;
+
+                        std::printf(
+                            "[F1 IMU] t=%.3f samples=%llu "
+                            "rate=%.2fHz interval=%.3fms "
+                            "ax=%.5f ay=%.5f az=%.5f "
+                            "gx=%.5f gy=%.5f gz=%.5f valid=%d\n",
+                            imu.timestamp,
+                            static_cast<unsigned long long>(
+                                imu.sequence),
+                            measuredHz,
+                            imuSampleInterval * 1000.0,
+                            imu.linearAcceleration.x,
+                            imu.linearAcceleration.y,
+                            imu.linearAcceleration.z,
+                            imu.angularVelocity.x,
+                            imu.angularVelocity.y,
+                            imu.angularVelocity.z,
+                            static_cast<int>(imu.valid)
+                        );
+
+                        imuLastLogTime = imu.timestamp;
+                    }
+                }
+
+            } else {
+
+                StopIMURecording();
+
+                imuRecordingError = false;
+
+                imuHistory.clear();
+
+                latestIMUGroundTruth =
+                    GroundTruthData{};
+
+                sensorManager.initialize(model);
+
+                imuSampleInterval = 0.0;
+                imuPreviousTimestamp = -1.0;
+                imuLastLogTime = -1.0;
+            }
+        }
         if (!modelReady) return;
 
         // Rewinding/restarting simulation time starts a fresh CSV capture.
@@ -1158,8 +1559,338 @@ struct F1RacingPlugin {
         }
     }
 
+    void DrawIMUPlots()
+    {
+        if (!ImGui::CollapsingHeader(
+                "Live IMU Graphs")) {
+            return;
+        }
+
+        if (ImPlot::GetCurrentContext() == nullptr) {
+
+            ImGui::TextUnformatted(
+                "ImPlot context unavailable."
+            );
+
+            return;
+        }
+
+        if (imuHistory.size() == 0) {
+
+            ImGui::TextUnformatted(
+                "Waiting for IMU measurements..."
+            );
+
+            return;
+        }
+
+        imuHistory.snapshot(imuPlotSnapshot);
+
+        const int count =
+            static_cast<int>(
+                imuPlotSnapshot.count
+            );
+
+        const double latest =
+            imuHistory.latestTimestamp();
+
+        const double xMax =
+            std::max(
+                IMUHistoryBuffer::HistorySeconds,
+                latest
+            );
+
+        const double xMin =
+            xMax - IMUHistoryBuffer::HistorySeconds;
+
+        const double* timestamps =
+            imuPlotSnapshot.timestamps.data();
+
+        const auto& channels =
+            imuPlotSnapshot.channels;
+
+        ImGui::Text(
+            "History: %d / %zu samples",
+            count,
+            IMUHistoryBuffer::Capacity
+        );
+
+        ImGui::TextUnformatted(
+            "Window: 10 seconds (simulation time)"
+        );
+
+        const ImVec2 plotSize(-1, 180);
+
+        auto setupAxes = [&](const char* units) {
+
+            ImPlot::SetupAxes(
+                "Simulation time (s)",
+                units,
+                ImPlotAxisFlags_None,
+                ImPlotAxisFlags_AutoFit
+            );
+
+            ImPlot::SetupAxisLimits(
+                ImAxis_X1,
+                xMin,
+                xMax,
+                ImPlotCond_Always
+            );
+        };
+
+        auto plotChannel = [&](
+            const char* label,
+            int channel) {
+
+            ImPlot::PlotLine(
+                label,
+                timestamps,
+                channels[channel].data(),
+                count
+            );
+        };
+
+
+        // Accelerometer.
+
+        if (ImGui::CollapsingHeader(
+                "Accelerometer Graph",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Raw acceleration##imu_accel",
+                    plotSize)) {
+
+                setupAxes("m/s^2");
+
+                plotChannel(
+                    "Ax", IMUHistoryBuffer::Ax
+                );
+
+                plotChannel(
+                    "Ay", IMUHistoryBuffer::Ay
+                );
+
+                plotChannel(
+                    "Az", IMUHistoryBuffer::Az
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Gyroscope.
+
+        if (ImGui::CollapsingHeader(
+                "Gyroscope Graph",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Angular velocity##imu_gyro",
+                    plotSize)) {
+
+                setupAxes("rad/s");
+
+                plotChannel(
+                    "Gx", IMUHistoryBuffer::Gx
+                );
+
+                plotChannel(
+                    "Gy", IMUHistoryBuffer::Gy
+                );
+
+                plotChannel(
+                    "Gz", IMUHistoryBuffer::Gz
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Ground truth comparison.
+
+        if (ImGui::CollapsingHeader(
+                "Yaw Rate Comparison")) {
+
+            if (ImPlot::BeginPlot(
+                    "IMU vs ground truth##imu_yaw",
+                    plotSize)) {
+
+                setupAxes("rad/s");
+
+                plotChannel(
+                    "IMU Gz",
+                    IMUHistoryBuffer::Gz
+                );
+
+                plotChannel(
+                    "Ground truth Wz",
+                    IMUHistoryBuffer::GroundTruthWz
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Four-wheel normal forces.
+
+        if (ImGui::CollapsingHeader(
+                "Tyre Normal Forces")) {
+
+            if (ImPlot::BeginPlot(
+                    "Wheel forces##imu_contacts",
+                    plotSize)) {
+
+                setupAxes("Force (N)");
+
+                plotChannel(
+                    "FL", IMUHistoryBuffer::FLNormal
+                );
+
+                plotChannel(
+                    "FR", IMUHistoryBuffer::FRNormal
+                );
+
+                plotChannel(
+                    "RL", IMUHistoryBuffer::RLNormal
+                );
+
+                plotChannel(
+                    "RR", IMUHistoryBuffer::RRNormal
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+    }
+
     void UpdateGui() {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        if (ImGui::CollapsingHeader(
+                "IMU Telemetry",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            const auto& imu = sensorManager.latestIMU();
+
+            ImGui::Text(
+                "IMU Status: %s",
+                !sensorManager.imuAvailable()
+                    ? "UNAVAILABLE"
+                    : imu.valid ? "ACTIVE" : "WAITING"
+            );
+
+            ImGui::Text(
+                "Target rate: %.1f Hz",
+                sensorManager.imuFrequency()
+            );
+
+            ImGui::Text(
+                "Measured rate: %.2f Hz",
+                imuSampleInterval > 0.0
+                    ? 1.0 / imuSampleInterval
+                    : 0.0
+            );
+
+            ImGui::Text(
+                "Sample interval: %.3f ms",
+                imuSampleInterval * 1000.0
+            );
+
+            ImGui::Text(
+                "Samples: %llu",
+                static_cast<unsigned long long>(
+                    sensorManager.imuSampleCount())
+            );
+
+            ImGui::Text(
+                "Timestamp: %.3f s",
+                imu.timestamp
+            );
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("CSV Recording");
+
+            ImGui::Text(
+                "Recording: %s",
+                imuRecordingError
+                    ? "ERROR"
+                    : imuRecorder.isRecording()
+                        ? "ACTIVE"
+                        : "WAITING"
+            );
+
+            ImGui::Text(
+                "Recorded samples: %llu",
+                static_cast<unsigned long long>(
+                    imuRecorder.recordedSamples())
+            );
+
+            ImGui::Text(
+                "Recording duration: %.3f s",
+                imuRecorder.isRecording()
+                    ? imu.timestamp - imuRecordingStartTime
+                    : 0.0
+            );
+
+            if (!imuRecorder.filename().empty()) {
+
+                ImGui::TextWrapped(
+                    "File: %s",
+                    imuRecorder.filename().c_str()
+                );
+            }
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("Accelerometer (m/s^2)");
+
+            ImGui::Text("Ax: %+.5f", imu.linearAcceleration.x);
+            ImGui::Text("Ay: %+.5f", imu.linearAcceleration.y);
+            ImGui::Text("Az: %+.5f", imu.linearAcceleration.z);
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("Gyroscope (rad/s)");
+
+            ImGui::Text("Gx: %+.5f", imu.angularVelocity.x);
+            ImGui::Text("Gy: %+.5f", imu.angularVelocity.y);
+            ImGui::Text("Gz: %+.5f", imu.angularVelocity.z);
+
+            ImGui::Separator();
+
+            ImGui::Text(
+                "Ground truth state: %s",
+                imu.valid &&
+                latestIMUGroundTruth.stateValid &&
+                std::abs(
+                    imu.timestamp -
+                    latestIMUGroundTruth.timestamp
+                ) < 1e-9
+                    ? "AVAILABLE"
+                    : "UNAVAILABLE"
+            );
+
+            ImGui::Text(
+                "Wheel contacts: %s",
+                imu.valid &&
+                latestIMUGroundTruth.contactsValid &&
+                std::abs(
+                    imu.timestamp -
+                    latestIMUGroundTruth.timestamp
+                ) < 1e-9
+                    ? "AVAILABLE"
+                    : "UNAVAILABLE"
+            );
+
+            DrawIMUPlots();
+
+            ImGui::Separator();
+        }
         bool autoEnabled = autonomousMode.load();
 
         if (ImGui::Checkbox("Autonomous Driving", &autoEnabled)) {
