@@ -435,5 +435,25 @@
   <sensor>
     <accelerometer name="imu_accel" site="imu_link"/>
     <gyro name="imu_gyro" site="imu_link"/>
-  </sensor>
+
+    <!-- Front-left wheel encoder -->
+    <jointpos name="encoder_fl_pos" joint="spin_FL"/>
+    <jointvel name="encoder_fl_vel" joint="spin_FL"/>
+
+    <!-- Front-right wheel encoder -->
+    <jointpos name="encoder_fr_pos" joint="spin_FR"/>
+    <jointvel name="encoder_fr_vel" joint="spin_FR"/>
+
+    <!-- Rear-left wheel encoder -->
+    <jointpos name="encoder_rl_pos" joint="spin_RL"/>
+    <jointvel name="encoder_rl_vel" joint="spin_RL"/>
+
+    <!-- Rear-right wheel encoder -->
+    <jointpos name="encoder_rr_pos" joint="spin_RR"/>
+    <jointvel name="encoder_rr_vel" joint="spin_RR"/>
+      <!-- Front steering angle sensors -->
+    <jointpos name="steering_fl_pos" joint="steer_FL"/>
+    <jointpos name="steering_fr_pos" joint="steer_FR"/>
+
+</sensor>
 </mujoco>

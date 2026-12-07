@@ -1,0 +1,148 @@
+# ==========================================
+# F1 Autonomous Racing
+# Extended Kalman Filter Configuration
+# ==========================================
+
+ekf:
+
+  enabled: true
+
+  state_dimension: 8
+
+  # ========================================
+  # Timing
+  # ========================================
+
+  timing:
+    prediction_frequency: 250.0
+    wheel_update_frequency: 100.0
+    output_frequency: 100.0
+
+    max_prediction_dt: 0.05
+    timestamp_tolerance: 0.000000001
+
+  # ========================================
+  # Initial state
+  # ========================================
+
+  initialization:
+
+    frame: local_odometry
+
+    x: 0.0
+    y: 0.0
+    yaw: 0.0
+
+    vx: 0.0
+    vy: 0.0
+
+    bias_ax: 0.0
+    bias_ay: 0.0
+    bias_gz: 0.0
+
+  # ========================================
+  # IMU configuration
+  # ========================================
+
+  imu:
+
+    enabled: true
+
+    use_acceleration_x: true
+    use_acceleration_y: true
+    use_angular_velocity_z: true
+
+  # ========================================
+  # Wheel encoder configuration
+  # ========================================
+
+  wheel_encoders:
+
+    enabled: true
+
+    front_left: true
+    front_right: true
+
+    rear_left: false
+    rear_right: false
+
+  # ========================================
+  # Initial state covariance — P
+  # ========================================
+
+  initial_covariance:
+
+    x: 0.01
+    y: 0.01
+    yaw: 0.001
+
+    vx: 0.01
+    vy: 0.01
+
+    bias_ax: 0.001
+    bias_ay: 0.001
+    bias_gz: 0.0001
+
+  # ========================================
+  # Process noise parameters
+  # ========================================
+
+  process_noise:
+
+    acceleration_x_variance: 1.6
+    acceleration_y_variance: 3.3
+
+    gyroscope_z_variance: 0.0001
+
+    accelerometer_bias_psd: 0.000001
+
+    gyroscope_bias_psd: 0.00000001
+
+  # ========================================
+  # Wheel measurement covariance — R
+  # Units: (m/s)^2
+  # ========================================
+
+  measurement_noise:
+
+    front_left_variance: 0.001
+    front_right_variance: 0.001
+
+    rear_left_variance: 1.0
+    rear_right_variance: 1.0
+
+  # ========================================
+  # Innovation gating
+  # ========================================
+
+  innovation_gating:
+
+    enabled: true
+
+    # Chi-squared threshold:
+    # 99% confidence, one-dimensional update.
+
+    nis_threshold: 6.635
+
+  # ========================================
+  # CSV recording
+  # ========================================
+
+  recording:
+
+    enabled: true
+
+    directory: "logs/ekf/"
+
+    flush_interval: 100
+
+  # ========================================
+  # Live visualization
+  # ========================================
+
+  visualization:
+
+    enabled: true
+
+    history_seconds: 10.0
+

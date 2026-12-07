@@ -106,7 +106,6 @@ set_target_properties(f1_mpc_validation PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
 
-
 # --------------------------------------------------
 # Standalone Dynamic MPC validation
 # --------------------------------------------------
@@ -151,7 +150,6 @@ set_target_properties(f1_dynamic_mpc_cornering PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
 
-
 # --------------------------------------------------
 # Dynamic MPC 10-step horizon benchmark
 # --------------------------------------------------
@@ -173,7 +171,6 @@ target_link_libraries(f1_dynamic_mpc_h10 PRIVATE
 set_target_properties(f1_dynamic_mpc_h10 PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
-
 
 # Dynamic MPC 15 m/s cornering benchmark
 add_executable(f1_dynamic_mpc_15ms
@@ -233,7 +230,6 @@ set_target_properties(f1_dynamic_mpc_28ms PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
 
-
 # Dynamic MPC 40 m/s standalone benchmark
 add_executable(f1_dynamic_mpc_40ms
     tests/test_dynamic_mpc_40ms.cpp
@@ -254,7 +250,6 @@ set_target_properties(f1_dynamic_mpc_40ms PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
 
-
 # Dynamic MPC 40 m/s actuator-consistent benchmark
 add_executable(f1_dynamic_mpc_40ms_actuator
     tests/test_dynamic_mpc_40ms_actuator.cpp
@@ -274,3 +269,58 @@ target_link_libraries(f1_dynamic_mpc_40ms_actuator PRIVATE
 set_target_properties(f1_dynamic_mpc_40ms_actuator PROPERTIES
     BUILD_RPATH "${CASADI_ROOT}/lib"
 )
+
+# ==========================================
+# F1_EKF_DEPENDENCIES
+# ==========================================
+
+find_package(Eigen3 CONFIG REQUIRED)
+find_package(yaml-cpp CONFIG REQUIRED)
+
+# ==========================================
+# ==========================================
+
+# ==========================================
+# ==========================================
+
+# ==========================================
+# F1_STATE_ESTIMATOR_LIBRARY
+#
+# Independent state estimation library.
+# No MuJoCo or CasADi dependency.
+# ==========================================
+
+add_library(f1_state_estimator STATIC
+
+    src/estimation/EKFConfig.cpp
+
+    src/estimation/ExtendedKalmanFilter.cpp
+
+    src/estimation/StateEstimator.cpp
+)
+
+target_include_directories(
+    f1_state_estimator
+
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/estimation
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sensors
+)
+
+target_link_libraries(
+    f1_state_estimator
+
+    PUBLIC
+        Eigen3::Eigen
+        yaml-cpp::yaml-cpp
+)
+
+target_compile_features(
+    f1_state_estimator
+
+    PUBLIC
+        cxx_std_17
+)
+
+# ==========================================
+# ==========================================
