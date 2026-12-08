@@ -26,7 +26,8 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
-
+#include "visualization/LiDARVisualizer.h"
+#include "visualization/LiDARVisualizationBridge.h"
 #include <mujoco/mujoco.h>
 #include <cstdio>
 
@@ -59,6 +60,8 @@ struct F1RacingPlugin {
 
     // IMU sensor acquisition.
     SensorManager sensorManager;
+    // CPU-side LiDAR point-cloud visualization.
+    LiDARVisualizer lidarVisualizer;
 
     // F1_LIVE_EKF_INTEGRATION
     estimation::LiveEKFIntegration liveEKF;
@@ -678,6 +681,47 @@ struct F1RacingPlugin {
 
         gt.contactsValid = true;
     }
+    // ==============================================
+    // Initialize or reset LiDAR visualization
+    // ==============================================
+
+    void InitializeLiDARVisualization()
+    {
+        // Remove snapshots from previous sessions.
+
+        LiDARVisualizationBridge::instance().clear();
+
+        // Reset CPU visualization resources.
+
+        lidarVisualizer.reset();
+
+        // Check whether LiDAR is available.
+
+        if (!sensorManager.lidarAvailable()) {
+            return;
+        }
+
+        // Initialize using the actual sensor configuration.
+
+        const bool initialized =
+            lidarVisualizer.initialize(
+                sensorManager.lidarConfig()
+            );
+
+        if (initialized) {
+
+            std::printf(
+                "[F1 LIDAR VIS] Visualizer initialized\n"
+            );
+
+        } else {
+
+            std::fprintf(
+                stderr,
+                "[F1 LIDAR VIS] Initialization failed\n"
+            );
+        }
+    }
 
     void OnModelLoaded(const mjModel* model) {
         std::lock_guard<std::mutex> lock(controllerMutex);
@@ -696,8 +740,14 @@ struct F1RacingPlugin {
 
         ResetEncoderTelemetry();
 
-        const bool imuReady = sensorManager.initialize(model);
+        const bool imuReady =
+            sensorManager.initialize(model);
+
         liveEKF.initialize(sensorManager);
+
+        // Initialize CPU-side LiDAR visualization.
+
+        InitializeLiDARVisualization();
 
         std::printf(
             "[F1 ENCODER] Initialization: %s, target_rate=%.1f Hz\n",
@@ -1401,7 +1451,6 @@ struct F1RacingPlugin {
                         model, data
                     );
                 }
-
                 liveEKF.update(
                     sensorManager,
                     imuUpdated,
@@ -1409,6 +1458,56 @@ struct F1RacingPlugin {
                     imuGroundTruth
                 );
 
+                // ==============================================
+                // LiDAR acquisition and visualization
+                // ==============================================
+
+                const bool lidarUpdated =
+                    sensorManager.updateLiDAR(
+                        data,
+                        imuStepTimestamp
+                    );
+
+                // Process only newly acquired LiDAR scans.
+
+                if (lidarUpdated) {
+
+                    // Retrieve the latest sensor measurements.
+
+                    const auto& lidarData =
+                        sensorManager.latestLiDAR();
+
+                    // Retrieve the sensor pose captured
+                    // at the time of LiDAR acquisition.
+
+                    const auto& lidarPose =
+                        sensorManager.latestLiDARScanPose();
+
+                    // Transform sensor-local coordinates
+                    // into world coordinates and assign colours.
+
+                    const bool visualizationUpdated =
+                        lidarVisualizer.update(
+                            lidarData,
+                            lidarPose
+                        );
+
+                    if (visualizationUpdated) {
+
+                        // Publish an immutable snapshot for
+                        // the Studio application rendering thread.
+
+                        LiDARVisualizationBridge::instance()
+                            .publish(lidarVisualizer);
+
+                    } else {
+
+                        // Prevent displaying an invalid scan.
+
+                        LiDARVisualizationBridge::instance()
+                            .clear();
+                    }
+                }
                 if (encoderUpdated) {
 
                     ProcessWheelEncoderTelemetry();
@@ -1498,24 +1597,27 @@ struct F1RacingPlugin {
                 }
 
             } else {
+                    StopIMURecording();
+                    imuRecordingError = false;
+                    imuHistory.clear();
+                    latestIMUGroundTruth =
+                        GroundTruthData{};
+                    // Reinitialize sensor acquisition.
+                    sensorManager.initialize(model);
+                    // Reinitialize state estimation.
+                    liveEKF.initialize(sensorManager);
+                    // Clear old LiDAR snapshots and
+                    // reinitialize the visualizer.
 
-                StopIMURecording();
+                    InitializeLiDARVisualization();
 
-                imuRecordingError = false;
+                    ResetEncoderTelemetry();
 
-                imuHistory.clear();
+                    imuSampleInterval = 0.0;
 
-                latestIMUGroundTruth =
-                    GroundTruthData{};
+                    imuPreviousTimestamp = -1.0;
 
-                sensorManager.initialize(model);
-                liveEKF.initialize(sensorManager);
-
-                ResetEncoderTelemetry();
-
-                imuSampleInterval = 0.0;
-                imuPreviousTimestamp = -1.0;
-                imuLastLogTime = -1.0;
+                    imuLastLogTime = -1.0;
             }
         }
         if (!modelReady) return;
@@ -3105,6 +3207,217 @@ struct F1RacingPlugin {
         ImGui::Separator();
     }
 
+    // ==============================================
+    // LiDAR visualization GUI controls
+    // ==============================================
+
+    void DrawLiDARVisualizationControls()
+    {
+        // ==========================================
+        // Validate sensor availability
+        // ==========================================
+
+        if (!sensorManager.lidarAvailable()) {
+
+            return;
+        }
+
+        if (!ImGui::CollapsingHeader(
+                "LiDAR Visualization",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            return;
+        }
+
+        ImGui::PushID("LiDARVisualizationControls");
+
+        // ==========================================
+        // Sensor information
+        // ==========================================
+
+        ImGui::TextUnformatted(
+            "Ouster OS1-64"
+        );
+
+        ImGui::Text(
+            "Acquisition frequency: %.1f Hz",
+            sensorManager.lidarFrequency()
+        );
+
+        ImGui::Text(
+            "Visualization points: %zu",
+            lidarVisualizer.pointCount()
+        );
+
+        ImGui::Text(
+            "Scan sequence: %llu",
+
+            static_cast<unsigned long long>(
+                lidarVisualizer.sequence()
+            )
+        );
+
+        ImGui::Text(
+            "Scan timestamp: %.3f s",
+            lidarVisualizer.timestamp()
+        );
+
+        ImGui::Separator();
+
+        // ==========================================
+        // Enable / disable visualization
+        // ==========================================
+
+        bool visualizationEnabled =
+            lidarVisualizer.isEnabled();
+
+        if (ImGui::Checkbox(
+                "Enable visualization",
+                &visualizationEnabled)) {
+
+            lidarVisualizer.setEnabled(
+                visualizationEnabled
+            );
+
+            if (!visualizationEnabled) {
+
+                // Immediately invalidate the published
+                // point cloud.
+
+                LiDARVisualizationBridge::instance()
+                    .clear();
+            }
+
+            std::printf(
+                "[F1 LIDAR VIS] Visualization: %s\n",
+                visualizationEnabled
+                    ? "ENABLED"
+                    : "DISABLED"
+            );
+        }
+
+        // ==========================================
+        // Colour mode selection
+        // ==========================================
+
+        int colorMode =
+            lidarVisualizer.colorMode() ==
+                LiDARColorMode::Range
+            ? 0
+            : 1;
+
+        const char* colorModes[] = {
+
+            "Range",
+            "Height"
+        };
+
+        if (ImGui::Combo(
+                "Colour mode",
+                &colorMode,
+                colorModes,
+                2)) {
+
+            const LiDARColorMode selectedMode =
+                colorMode == 0
+                    ? LiDARColorMode::Range
+                    : LiDARColorMode::Height;
+
+            lidarVisualizer.setColorMode(
+                selectedMode
+            );
+
+            std::printf(
+                "[F1 LIDAR VIS] Colour mode: %s\n",
+                colorModes[colorMode]
+            );
+        }
+
+        ImGui::Separator();
+
+        // ==========================================
+        // Colour mode description
+        // ==========================================
+
+        if (colorMode == 0) {
+
+            ImGui::TextWrapped(
+                "Range colouring: distance from "
+                "the LiDAR sensor."
+            );
+
+            ImGui::TextDisabled(
+                "Red = Near | Blue = Far"
+            );
+
+        } else {
+
+            ImGui::TextWrapped(
+                "Height colouring: vertical elevation "
+                "in world coordinates."
+            );
+
+            ImGui::TextDisabled(
+                "Red = Low | Blue = High"
+            );
+        }
+
+        // ==========================================
+        // Runtime LiDAR point-size adjustment
+        // ==========================================
+
+        float pointSize = lidarVisualizer.pointSize();
+
+        if (ImGui::SliderFloat(
+                "Point size",
+                &pointSize,
+                1.0f,
+                5.0f,
+                "%.1f px")) {
+
+            lidarVisualizer.setPointSize(pointSize);
+        }
+
+        if (ImGui::Button("Reset Point Size")) {
+
+            lidarVisualizer.setPointSize(2.0f);
+        }
+
+        ImGui::TextDisabled(
+            "Default point size: 2.0 pixels"
+        );
+        ImGui::Separator();
+
+        // ==========================================
+        // Visualization status
+        // ==========================================
+
+        if (visualizationEnabled) {
+
+            ImGui::TextColored(
+                ImVec4(0.2f, 1.0f, 0.3f, 1.0f),
+                "Visualization: ACTIVE"
+            );
+
+        } else {
+
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                "Visualization: DISABLED"
+            );
+        }
+
+        ImGui::TextDisabled(
+            "Colour changes apply on the next scan."
+        );
+
+        ImGui::TextDisabled(
+            "Sensor acquisition remains active."
+        );
+
+        ImGui::PopID();
+    }
+
     void UpdateGui() {
         std::lock_guard<std::mutex> lock(controllerMutex);
 
@@ -3230,6 +3543,9 @@ struct F1RacingPlugin {
             ImGui::Separator();
         }
         DrawWheelEncoderTelemetry();
+
+        // LiDAR visualization controls.
+        DrawLiDARVisualizationControls();
 
         bool autoEnabled = autonomousMode.load();
 

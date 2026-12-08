@@ -1,7 +1,56 @@
 #pragma once
 
+#include <vector>
+#include <string>
 #include <cstdint>
+#include <cstddef>
 #include <array>
+
+struct LiDARPoint {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+
+    float range = 0.0f;
+
+    std::uint16_t ring = 0;
+    std::uint16_t column = 0;
+};
+
+struct LiDARData {
+    double timestamp = 0.0;
+    std::uint64_t sequence = 0;
+
+    std::string frameId = "lidar_link";
+
+    int verticalChannels = 0;
+    int horizontalSamples = 0;
+
+    std::vector<LiDARPoint> points;
+    std::vector<float> ranges;
+
+    std::size_t totalRays = 0;
+    std::size_t validPoints = 0;
+
+    double acquisitionTimeMs = 0.0;
+
+    bool valid = false;
+};
+
+struct LiDARScanPose {
+
+    std::array<double, 3> position{};
+
+    std::array<double, 9> rotation{
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0
+    };
+
+    double timestamp = 0.0;
+
+    bool valid = false;
+};
 
 struct Vector3 {
     double x = 0.0;

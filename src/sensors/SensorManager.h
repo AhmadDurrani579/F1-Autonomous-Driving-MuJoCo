@@ -4,6 +4,7 @@
 #include "WheelEncoder.h"
 #include "SteeringSensor.h"
 #include "VehicleGeometry.h"
+#include "LiDARSensor.h"
 
 class SensorManager {
 public:
@@ -94,6 +95,51 @@ public:
         return geometry_.isInitialized();
     }
 
+    // ==========================================
+    // LiDAR interface
+    // ==========================================
+
+    bool updateLiDAR(
+        mjData* data,
+        double sensorTimestamp
+    );
+
+    const LiDARData& latestLiDAR() const {
+        return latestLiDAR_;
+    }
+
+    bool lidarAvailable() const {
+        return lidar_.isInitialized();
+    }
+
+    bool lidarUpdated() const {
+        return lidarUpdated_;
+    }
+
+    double lidarFrequency() const {
+        return lidar_.isInitialized()
+            ? lidar_.frequency()
+            : 0.0;
+    }
+
+    std::uint64_t lidarSampleCount() const {
+        return lidarSampleCount_;
+    }
+
+    const std::string& lidarLastError() const {
+        return lidar_.lastError();
+    }
+
+    const LiDARScanPose& latestLiDARScanPose() const
+    {
+        return lidar_.latestScanPose();
+    }
+
+    const LiDARConfig& lidarConfig() const
+    {
+        return lidar_.config();
+    }
+
 private:
     VehicleGeometry geometry_;
 
@@ -124,4 +170,29 @@ private:
     std::uint64_t imuSampleCount_ = 0;
     std::uint64_t wheelEncoderSampleCount_ = 0;
     std::uint64_t steeringSampleCount_ = 0;
+
+
+    // ==========================================
+    // LiDAR sensor and measurement
+    // ==========================================
+
+    LiDARSensor lidar_;
+
+    LiDARData latestLiDAR_;
+
+    // ==========================================
+    // LiDAR scheduling
+    // ==========================================
+
+    double lidarPeriod_ = 0.0;
+
+    double nextLiDARTime_ = 0.0;
+
+    double lastLiDARUpdateTime_ = 0.0;
+
+    bool lidarClockInitialized_ = false;
+
+    bool lidarUpdated_ = false;
+
+    std::uint64_t lidarSampleCount_ = 0;
 };

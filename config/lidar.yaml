@@ -1,0 +1,36 @@
+lidar:
+  enabled: true
+
+  hardware:
+    manufacturer: "Ouster"
+    model: "OS1-64"
+    site_name: "lidar_link"
+    frame_id: "lidar_link"
+
+  scanning:
+    vertical_channels: 64
+    horizontal_samples: 512
+    horizontal_fov_deg: 360.0
+    vertical_min_deg: -22.5
+    vertical_max_deg: 22.5
+    frequency_hz: 10.0
+
+  range:
+    min_m: 0.5
+    max_m: 200.0
+
+  noise:
+    enabled: false
+    range_stddev_m: 0.01
+
+  filtering:
+    exclude_ego_vehicle: true
+
+  recording:
+    enabled: false
+    directory: "logs/lidar"
+
+  visualization:
+    enabled: true
+    point_size: 2.0
+    color_mode: "range"
