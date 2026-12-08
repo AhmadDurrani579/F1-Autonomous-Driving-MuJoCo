@@ -1,9 +1,19 @@
+#include "../estimation/LiveEKFIntegration.h"
+
+#include "../sensors/WheelEncoderRecorder.h"
+#include "../sensors/WheelEncoderHistoryBuffer.h"
+#include <chrono>
 #include "studio/ux/plugin.h"
 #include "imgui.h"
+#include "implot.h"
 #include <atomic>
 #include "controllers/PurePursuit.h"
 #include "controllers/MPCController.h"
 #include "controllers/DynamicMPCController.h"
+#include "sensors/SensorManager.h"
+#include "sensors/IMURecorder.h"
+#include "sensors/IMUHistoryBuffer.h"
+#include <chrono>
 #include <mutex>
 #include "models/LongitudinalControlAdapter.h"
 #include "controllers/ControllerManager.h"
@@ -16,7 +26,8 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
-
+#include "visualization/LiDARVisualizer.h"
+#include "visualization/LiDARVisualizationBridge.h"
 #include <mujoco/mujoco.h>
 #include <cstdio>
 
@@ -46,6 +57,66 @@ struct F1RacingPlugin {
     // DYNAMIC_MPC_INTEGRATION_INSTALLED
     std::mutex controllerMutex;
     ControllerManager controllerManager;
+
+    // IMU sensor acquisition.
+    SensorManager sensorManager;
+    // CPU-side LiDAR point-cloud visualization.
+    LiDARVisualizer lidarVisualizer;
+
+    // F1_LIVE_EKF_INTEGRATION
+    estimation::LiveEKFIntegration liveEKF;
+
+    IMURecorder imuRecorder;
+
+    IMUHistoryBuffer imuHistory;
+
+    IMUHistoryBuffer::Snapshot imuPlotSnapshot;
+
+    GroundTruthData imuGroundTruth;
+
+    GroundTruthData latestIMUGroundTruth;
+
+    int chassisQposAdr = -1;
+    int rearLeftCollisionGeomId = -1;
+    int rearRightCollisionGeomId = -1;
+
+    bool imuRecordingError = false;
+
+    std::uint64_t imuRecordingSession = 0;
+
+    double imuRecordingStartTime = 0.0;
+
+    double imuStepTimestamp = -1.0;
+    double imuSampleInterval = 0.0;
+    double imuPreviousTimestamp = -1.0;
+    double imuLastLogTime = -1.0;
+    bool imuStepPending = false;
+
+    // WHEEL_ENCODER_TELEMETRY_INSTALLED
+    double encoderSampleInterval = 0.0;
+    double encoderPreviousTimestamp = -1.0;
+    double encoderLastLogTime = -1.0;
+
+    GroundTruthData latestEncoderGroundTruth;
+
+    // WHEEL_ENCODER_SHARED_DIAGNOSTICS
+    WheelEncoderDiagnosticsData latestEncoderDiagnostics;
+
+    // WHEEL_ENCODER_LIVE_GRAPHS_INSTALLED
+
+    WheelEncoderHistoryBuffer encoderHistory;
+
+    WheelEncoderHistoryBuffer::Snapshot
+        encoderPlotSnapshot;
+
+    // WHEEL_ENCODER_RECORDING_INSTALLED
+    WheelEncoderRecorder wheelEncoderRecorder;
+
+    bool encoderRecordingError = false;
+
+    std::uint64_t encoderRecordingSession = 0;
+
+    double encoderRecordingStartTime = 0.0;
 
     PurePursuit* startupController = nullptr;
 
@@ -382,7 +453,7 @@ struct F1RacingPlugin {
             << data->qvel[steerFLDofAdr] << ','
             << data->qvel[steerFRDofAdr] << ','
             << data->actuator_force[steeringFL] << ','
-            << data->actuator_force[steeringFR] << '\\n';
+            << data->actuator_force[steeringFR] << '\n';
 
         stepCsvNext = data->time + kSteeringSamplePeriod;
 
@@ -403,8 +474,293 @@ struct F1RacingPlugin {
         }
     }
 
+    bool StartIMURecording(double timestamp) {
+
+        imuRecorder.stop();
+
+        imuRecordingError = false;
+
+        const auto now =
+            std::chrono::system_clock::now()
+                .time_since_epoch();
+
+        const auto ticks =
+            std::chrono::duration_cast<
+                std::chrono::nanoseconds
+            >(now).count();
+
+        ++imuRecordingSession;
+
+        const std::string filename =
+            "logs/imu/imu_" +
+            std::to_string(ticks) +
+            "_" +
+            std::to_string(imuRecordingSession) +
+            ".csv";
+
+        if (!imuRecorder.start(filename)) {
+
+            imuRecordingError = true;
+
+            std::printf(
+                "[F1 IMU CSV] ERROR opening %s\\n",
+                filename.c_str()
+            );
+
+            return false;
+        }
+
+        imuRecordingStartTime = timestamp;
+
+        std::printf(
+            "[F1 IMU CSV] START file=%s rate=250Hz\\n",
+            filename.c_str()
+        );
+
+        return true;
+    }
+
+    void StopIMURecording() {
+
+        if (imuRecorder.isRecording()) {
+
+            std::printf(
+                "[F1 IMU CSV] STOP samples=%llu\\n",
+                static_cast<unsigned long long>(
+                    imuRecorder.recordedSamples())
+            );
+        }
+
+        imuRecorder.stop();
+    }
+
+    void CaptureIMUGroundTruth(
+        const mjModel* model,
+        const mjData* data)
+    {
+        imuGroundTruth = GroundTruthData{};
+
+        auto& gt = imuGroundTruth;
+        gt.timestamp = data->time;
+
+        if (!modelReady ||
+            chassisQposAdr < 0 ||
+            chassisDofAdr < 0 ||
+            steerFLQposAdr < 0 ||
+            steerFRQposAdr < 0 ||
+            chassisQposAdr + 7 > model->nq ||
+            chassisDofAdr + 6 > model->nv ||
+            steerFLQposAdr >= model->nq ||
+            steerFRQposAdr >= model->nq) {
+            return;
+        }
+
+        const mjtNum* q =
+            data->qpos + chassisQposAdr;
+
+        const mjtNum* v =
+            data->qvel + chassisDofAdr;
+
+        for (int i = 0; i < 7; ++i) {
+            if (!std::isfinite(q[i])) return;
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            if (!std::isfinite(v[i])) return;
+        }
+
+        gt.position = {q[0], q[1], q[2]};
+
+        // Quaternion to local-to-world rotation matrix.
+        mjtNum R[9];
+
+        mju_quat2Mat(R, q + 3);
+
+        gt.orientation = {
+            std::atan2(R[7], R[8]),
+            std::atan2(-R[6], std::hypot(R[7], R[8])),
+            std::atan2(R[3], R[0])
+        };
+
+        // World linear velocity -> body frame: R^T * v.
+        gt.linearVelocity = {
+            R[0]*v[0] + R[3]*v[1] + R[6]*v[2],
+            R[1]*v[0] + R[4]*v[1] + R[7]*v[2],
+            R[2]*v[0] + R[5]*v[1] + R[8]*v[2]
+        };
+
+        // Freejoint angular velocity is body-local.
+        gt.angularVelocity = {
+            v[3], v[4], v[5]
+        };
+
+        gt.steeringFL =
+            data->qpos[steerFLQposAdr];
+
+        gt.steeringFR =
+            data->qpos[steerFRQposAdr];
+
+        gt.stateValid =
+            std::isfinite(gt.steeringFL) &&
+            std::isfinite(gt.steeringFR);
+    }
+
+    void CaptureIMUWheelContacts(
+        const mjModel* model,
+        const mjData* data)
+    {
+        auto& gt = imuGroundTruth;
+
+        const int wheelIds[4] = {
+            frontLeftCollisionGeomId,
+            frontRightCollisionGeomId,
+            rearLeftCollisionGeomId,
+            rearRightCollisionGeomId
+        };
+
+        gt.wheels = {};
+        gt.contactsValid = false;
+
+        if (!modelReady ||
+            groundGeomId < 0 ||
+            groundGeomId >= model->ngeom) {
+            return;
+        }
+
+        for (int id : wheelIds) {
+            if (id < 0 || id >= model->ngeom) return;
+        }
+
+        // One pass over the solved contacts.
+        for (int i = 0; i < data->ncon; ++i) {
+
+            const mjContact& contact = data->contact[i];
+
+            int otherGeom = -1;
+
+            if (contact.geom[0] == groundGeomId) {
+                otherGeom = contact.geom[1];
+            } else if (contact.geom[1] == groundGeomId) {
+                otherGeom = contact.geom[0];
+            } else {
+                continue;
+            }
+
+            for (int w = 0; w < 4; ++w) {
+
+                if (otherGeom != wheelIds[w]) continue;
+
+                auto& stats = gt.wheels[w];
+
+                ++stats.detectedContacts;
+
+                if (contact.efc_address < 0) break;
+
+                mjtNum wrench[6] = {};
+
+                mj_contactForce(
+                    model, data, i, wrench
+                );
+
+                if (!std::isfinite(wrench[0]) ||
+                    !std::isfinite(wrench[1]) ||
+                    !std::isfinite(wrench[2])) {
+                    return;
+                }
+
+                ++stats.activeContacts;
+
+                stats.normalForce += wrench[0];
+
+                stats.tangentialForce +=
+                    std::hypot(wrench[1], wrench[2]);
+
+                break;
+            }
+        }
+
+        gt.contactsValid = true;
+    }
+    // ==============================================
+    // Initialize or reset LiDAR visualization
+    // ==============================================
+
+    void InitializeLiDARVisualization()
+    {
+        // Remove snapshots from previous sessions.
+
+        LiDARVisualizationBridge::instance().clear();
+
+        // Reset CPU visualization resources.
+
+        lidarVisualizer.reset();
+
+        // Check whether LiDAR is available.
+
+        if (!sensorManager.lidarAvailable()) {
+            return;
+        }
+
+        // Initialize using the actual sensor configuration.
+
+        const bool initialized =
+            lidarVisualizer.initialize(
+                sensorManager.lidarConfig()
+            );
+
+        if (initialized) {
+
+            std::printf(
+                "[F1 LIDAR VIS] Visualizer initialized\n"
+            );
+
+        } else {
+
+            std::fprintf(
+                stderr,
+                "[F1 LIDAR VIS] Initialization failed\n"
+            );
+        }
+    }
+
     void OnModelLoaded(const mjModel* model) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        imuStepTimestamp = -1.0;
+        imuSampleInterval = 0.0;
+        imuPreviousTimestamp = -1.0;
+        imuLastLogTime = -1.0;
+        imuStepPending = false;
+
+        StopIMURecording();
+
+        imuRecordingError = false;
+
+        imuRecordingStartTime = 0.0;
+
+        ResetEncoderTelemetry();
+
+        const bool imuReady =
+            sensorManager.initialize(model);
+
+        liveEKF.initialize(sensorManager);
+
+        // Initialize CPU-side LiDAR visualization.
+
+        InitializeLiDARVisualization();
+
+        std::printf(
+            "[F1 ENCODER] Initialization: %s, target_rate=%.1f Hz\n",
+            sensorManager.wheelEncoderAvailable()
+                ? "SUCCESS" : "UNAVAILABLE",
+            sensorManager.wheelEncoderFrequency()
+        );
+
+        std::printf(
+            "[F1 IMU] Initialization: %s, target_rate=%.1f Hz\n",
+            imuReady ? "SUCCESS" : "UNAVAILABLE",
+            sensorManager.imuFrequency()
+        );
         chassisId = mj_name2id(
             model, mjOBJ_BODY, "chassis"
         );
@@ -437,6 +793,19 @@ struct F1RacingPlugin {
         frontRightCollisionGeomId =
             mj_name2id(model, mjOBJ_GEOM, "FR_collision");
 
+        rearLeftCollisionGeomId =
+            mj_name2id(model, mjOBJ_GEOM, "RL_collision");
+
+        rearRightCollisionGeomId =
+            mj_name2id(model, mjOBJ_GEOM, "RR_collision");
+
+        chassisQposAdr = -1;
+        imuGroundTruth = GroundTruthData{};
+
+        latestIMUGroundTruth = GroundTruthData{};
+
+        imuHistory.clear();
+
         if (chassisId < 0) return;
 
         const int jointAdr = model->body_jntadr[chassisId];
@@ -445,6 +814,7 @@ struct F1RacingPlugin {
             model->jnt_type[jointAdr] != mjJNT_FREE) return;
 
         chassisDofAdr = model->jnt_dofadr[jointAdr];
+        chassisQposAdr = model->jnt_qposadr[jointAdr];
 
         steeringFL = mj_name2id(
             model, mjOBJ_ACTUATOR, "steering_FL"
@@ -538,6 +908,13 @@ struct F1RacingPlugin {
 
     void PreStep(const mjModel* model, mjData* data) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        // Sensors are computed before state integration.
+        imuStepTimestamp = data->time;
+        imuStepPending = true;
+
+        CaptureIMUGroundTruth(model, data);
+
         if (!modelReady) return;
 
         if (!autonomousMode.load()) {
@@ -843,8 +1220,406 @@ struct F1RacingPlugin {
         data->ctrl[motorRR] = rearTorque;
     }
 
+
+
+    void StopWheelEncoderRecording()
+    {
+        if (wheelEncoderRecorder.isRecording()) {
+
+            std::printf(
+                "[F1 ENCODER CSV] STOP samples=%llu\n",
+                static_cast<unsigned long long>(
+                    wheelEncoderRecorder.recordedSamples())
+            );
+        }
+
+        wheelEncoderRecorder.stop();
+    }
+
+    void StartWheelEncoderRecording(double timestamp)
+    {
+        StopWheelEncoderRecording();
+
+        encoderRecordingError = false;
+
+        encoderRecordingStartTime = timestamp;
+
+        const auto ticks =
+            std::chrono::duration_cast<
+                std::chrono::nanoseconds>(
+                std::chrono::system_clock::now()
+                    .time_since_epoch()
+            ).count();
+
+        const std::string filename =
+            "logs/encoders/encoder_" +
+            std::to_string(ticks) + "_" +
+            std::to_string(++encoderRecordingSession) +
+            ".csv";
+
+        if (!wheelEncoderRecorder.start(filename)) {
+
+            encoderRecordingError = true;
+
+            std::printf(
+                "[F1 ENCODER CSV] START ERROR file=%s\n",
+                filename.c_str()
+            );
+
+            return;
+        }
+
+        std::printf(
+            "[F1 ENCODER CSV] START file=%s rate=100Hz\n",
+            filename.c_str()
+        );
+    }
+
+    void ResetEncoderTelemetry()
+    {
+        StopWheelEncoderRecording();
+
+        encoderRecordingError = false;
+        encoderRecordingStartTime = 0.0;
+
+        encoderSampleInterval = 0.0;
+        encoderPreviousTimestamp = -1.0;
+        encoderLastLogTime = -1.0;
+
+        latestEncoderGroundTruth = GroundTruthData{};
+
+        latestEncoderDiagnostics =
+            WheelEncoderDiagnosticsData{};
+
+        encoderHistory.clear();
+    }
+
+    void ProcessWheelEncoderTelemetry()
+    {
+        const auto& encoder =
+            sensorManager.latestWheelEncoder();
+
+        if (!encoder.valid) {
+            return;
+        }
+
+        // Handle a new acquisition session or time rewind.
+        if (encoder.sequence == 1 ||
+            encoder.timestamp < encoderPreviousTimestamp) {
+
+            ResetEncoderTelemetry();
+
+            StartWheelEncoderRecording(
+                encoder.timestamp
+            );
+        }
+
+        if (encoderPreviousTimestamp >= 0.0) {
+
+            encoderSampleInterval =
+                encoder.timestamp - encoderPreviousTimestamp;
+        }
+
+        encoderPreviousTimestamp = encoder.timestamp;
+
+        // Capture the vehicle state belonging to the
+        // encoder timestamp, not the previous IMU sample.
+        latestEncoderGroundTruth = GroundTruthData{};
+
+        if (imuGroundTruth.stateValid &&
+            std::abs(
+                imuGroundTruth.timestamp -
+                encoder.timestamp
+            ) < 1e-9) {
+
+            latestEncoderGroundTruth = imuGroundTruth;
+        }
+
+        latestEncoderDiagnostics =
+            WheelEncoderDiagnostics::calculate(
+                encoder,
+                imuGroundTruth,
+                sensorManager.vehicleGeometry()
+            );
+
+        encoderHistory.push(
+            encoder,
+            latestEncoderDiagnostics
+        );
+
+        if (wheelEncoderRecorder.isRecording()) {
+
+            if (!wheelEncoderRecorder.record(
+                    encoder,
+                    imuGroundTruth,
+                    latestEncoderDiagnostics)) {
+
+                encoderRecordingError = true;
+
+                StopWheelEncoderRecording();
+
+                std::printf(
+                    "[F1 ENCODER CSV] WRITE ERROR\n"
+                );
+            }
+        }
+
+        // Diagnostic output at 1 Hz simulation time.
+        if (encoderLastLogTime < 0.0 ||
+            encoder.timestamp - encoderLastLogTime >=
+                1.0 - 1e-9) {
+
+            const double measuredHz =
+                encoderSampleInterval > 0.0
+                    ? 1.0 / encoderSampleInterval
+                    : 0.0;
+
+            const double meanWheelSpeed =
+                (
+                    encoder.wheels[0].linearVelocity +
+                    encoder.wheels[1].linearVelocity +
+                    encoder.wheels[2].linearVelocity +
+                    encoder.wheels[3].linearVelocity
+                ) / 4.0;
+
+            const double referenceVx =
+                latestEncoderGroundTruth.stateValid
+                    ? latestEncoderGroundTruth.linearVelocity.x
+                    : 0.0;
+
+            std::printf(
+                "[F1 ENCODER] t=%.3f samples=%llu "
+                "rate=%.2fHz interval=%.3fms "
+                "fl=%.5f fr=%.5f rl=%.5f rr=%.5f "
+                "mean=%.5f gt_vx=%.5f "
+                "valid=%d gt_valid=%d\n",
+
+                encoder.timestamp,
+
+                static_cast<unsigned long long>(
+                    encoder.sequence),
+
+                measuredHz,
+                encoderSampleInterval * 1000.0,
+
+                encoder.wheels[0].linearVelocity,
+                encoder.wheels[1].linearVelocity,
+                encoder.wheels[2].linearVelocity,
+                encoder.wheels[3].linearVelocity,
+
+                meanWheelSpeed,
+                referenceVx,
+
+                static_cast<int>(encoder.valid),
+
+                static_cast<int>(
+                    latestEncoderGroundTruth.stateValid)
+            );
+
+            encoderLastLogTime = encoder.timestamp;
+        }
+    }
+
     void PostStep(const mjModel* model, mjData* data) {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        // IMU_RUNTIME_INTEGRATION
+
+        if (imuStepPending) {
+
+            imuStepPending = false;
+
+            const double expectedTime =
+                imuStepTimestamp + model->opt.timestep;
+
+            // Reject a discontinuous or automatically reset step.
+            if (std::abs(data->time - expectedTime) < 1e-8) {
+
+                const bool imuUpdated =
+                    sensorManager.update(
+                        data, imuStepTimestamp
+                    );
+
+                const bool encoderUpdated =
+                    sensorManager.wheelEncoderUpdated();
+
+                // Capture contact forces once when
+                // either sensor requires them.
+                if (imuUpdated || encoderUpdated) {
+
+                    CaptureIMUWheelContacts(
+                        model, data
+                    );
+                }
+                liveEKF.update(
+                    sensorManager,
+                    imuUpdated,
+                    encoderUpdated,
+                    imuGroundTruth
+                );
+
+                // ==============================================
+                // LiDAR acquisition and visualization
+                // ==============================================
+
+                const bool lidarUpdated =
+                    sensorManager.updateLiDAR(
+                        data,
+                        imuStepTimestamp
+                    );
+
+                // Process only newly acquired LiDAR scans.
+
+                if (lidarUpdated) {
+
+                    // Retrieve the latest sensor measurements.
+
+                    const auto& lidarData =
+                        sensorManager.latestLiDAR();
+
+                    // Retrieve the sensor pose captured
+                    // at the time of LiDAR acquisition.
+
+                    const auto& lidarPose =
+                        sensorManager.latestLiDARScanPose();
+
+                    // Transform sensor-local coordinates
+                    // into world coordinates and assign colours.
+
+                    const bool visualizationUpdated =
+                        lidarVisualizer.update(
+                            lidarData,
+                            lidarPose
+                        );
+
+                    if (visualizationUpdated) {
+
+                        // Publish an immutable snapshot for
+                        // the Studio application rendering thread.
+
+                        LiDARVisualizationBridge::instance()
+                            .publish(lidarVisualizer);
+
+                    } else {
+
+                        // Prevent displaying an invalid scan.
+
+                        LiDARVisualizationBridge::instance()
+                            .clear();
+                    }
+                }
+                if (encoderUpdated) {
+
+                    ProcessWheelEncoderTelemetry();
+                }
+
+                if (imuUpdated) {
+
+                    const auto& imu = sensorManager.latestIMU();
+
+                    if (imu.sequence == 1 ||
+                        imu.timestamp < imuPreviousTimestamp) {
+
+                        imuSampleInterval = 0.0;
+                        imuPreviousTimestamp = -1.0;
+                        imuLastLogTime = -1.0;
+                    }
+
+                    if (imuPreviousTimestamp >= 0.0) {
+                        imuSampleInterval =
+                            imu.timestamp - imuPreviousTimestamp;
+                    }
+
+                    imuPreviousTimestamp = imu.timestamp;
+
+                    // IMU_CSV_RECORDING_INTEGRATED
+
+                    // Sequence restarts when simulation time resets.
+                    if (imu.sequence == 1) {
+
+                        StopIMURecording();
+
+                        StartIMURecording(imu.timestamp);
+                    }
+
+                    latestIMUGroundTruth =
+                        imuGroundTruth;
+
+                    imuHistory.push(
+                        imu, latestIMUGroundTruth
+                    );
+
+                    if (imuRecorder.isRecording()) {
+
+                        if (!imuRecorder.record(
+                                imu, imuGroundTruth)) {
+
+                            imuRecordingError = true;
+
+                            StopIMURecording();
+
+                            std::printf(
+                                "[F1 IMU CSV] WRITE ERROR\\n"
+                            );
+                        }
+                    }
+
+                    // Diagnostic output at 1 Hz simulation time.
+                    if (imuLastLogTime < 0.0 ||
+                        imu.timestamp - imuLastLogTime >= 1.0 - 1e-9) {
+
+                        const double measuredHz =
+                            imuSampleInterval > 0.0
+                                ? 1.0 / imuSampleInterval
+                                : 0.0;
+
+                        std::printf(
+                            "[F1 IMU] t=%.3f samples=%llu "
+                            "rate=%.2fHz interval=%.3fms "
+                            "ax=%.5f ay=%.5f az=%.5f "
+                            "gx=%.5f gy=%.5f gz=%.5f valid=%d\n",
+                            imu.timestamp,
+                            static_cast<unsigned long long>(
+                                imu.sequence),
+                            measuredHz,
+                            imuSampleInterval * 1000.0,
+                            imu.linearAcceleration.x,
+                            imu.linearAcceleration.y,
+                            imu.linearAcceleration.z,
+                            imu.angularVelocity.x,
+                            imu.angularVelocity.y,
+                            imu.angularVelocity.z,
+                            static_cast<int>(imu.valid)
+                        );
+
+                        imuLastLogTime = imu.timestamp;
+                    }
+                }
+
+            } else {
+                    StopIMURecording();
+                    imuRecordingError = false;
+                    imuHistory.clear();
+                    latestIMUGroundTruth =
+                        GroundTruthData{};
+                    // Reinitialize sensor acquisition.
+                    sensorManager.initialize(model);
+                    // Reinitialize state estimation.
+                    liveEKF.initialize(sensorManager);
+                    // Clear old LiDAR snapshots and
+                    // reinitialize the visualizer.
+
+                    InitializeLiDARVisualization();
+
+                    ResetEncoderTelemetry();
+
+                    imuSampleInterval = 0.0;
+
+                    imuPreviousTimestamp = -1.0;
+
+                    imuLastLogTime = -1.0;
+            }
+        }
         if (!modelReady) return;
 
         // Rewinding/restarting simulation time starts a fresh CSV capture.
@@ -1158,8 +1933,1620 @@ struct F1RacingPlugin {
         }
     }
 
+    void DrawIMUPlots()
+    {
+        if (!ImGui::CollapsingHeader(
+                "Live IMU Graphs")) {
+            return;
+        }
+
+        if (ImPlot::GetCurrentContext() == nullptr) {
+
+            ImGui::TextUnformatted(
+                "ImPlot context unavailable."
+            );
+
+            return;
+        }
+
+        if (imuHistory.size() == 0) {
+
+            ImGui::TextUnformatted(
+                "Waiting for IMU measurements..."
+            );
+
+            return;
+        }
+
+        imuHistory.snapshot(imuPlotSnapshot);
+
+        const int count =
+            static_cast<int>(
+                imuPlotSnapshot.count
+            );
+
+        const double latest =
+            imuHistory.latestTimestamp();
+
+        const double xMax =
+            std::max(
+                IMUHistoryBuffer::HistorySeconds,
+                latest
+            );
+
+        const double xMin =
+            xMax - IMUHistoryBuffer::HistorySeconds;
+
+        const double* timestamps =
+            imuPlotSnapshot.timestamps.data();
+
+        const auto& channels =
+            imuPlotSnapshot.channels;
+
+        ImGui::Text(
+            "History: %d / %zu samples",
+            count,
+            IMUHistoryBuffer::Capacity
+        );
+
+        ImGui::TextUnformatted(
+            "Window: 10 seconds (simulation time)"
+        );
+
+        const ImVec2 plotSize(-1, 180);
+
+        auto setupAxes = [&](const char* units) {
+
+            ImPlot::SetupAxes(
+                "Simulation time (s)",
+                units,
+                ImPlotAxisFlags_None,
+                ImPlotAxisFlags_AutoFit
+            );
+
+            ImPlot::SetupAxisLimits(
+                ImAxis_X1,
+                xMin,
+                xMax,
+                ImPlotCond_Always
+            );
+        };
+
+        auto plotChannel = [&](
+            const char* label,
+            int channel) {
+
+            ImPlot::PlotLine(
+                label,
+                timestamps,
+                channels[channel].data(),
+                count
+            );
+        };
+
+
+        // Accelerometer.
+
+        if (ImGui::CollapsingHeader(
+                "Accelerometer Graph",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Raw acceleration##imu_accel",
+                    plotSize)) {
+
+                setupAxes("m/s^2");
+
+                plotChannel(
+                    "Ax", IMUHistoryBuffer::Ax
+                );
+
+                plotChannel(
+                    "Ay", IMUHistoryBuffer::Ay
+                );
+
+                plotChannel(
+                    "Az", IMUHistoryBuffer::Az
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Gyroscope.
+
+        if (ImGui::CollapsingHeader(
+                "Gyroscope Graph",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Angular velocity##imu_gyro",
+                    plotSize)) {
+
+                setupAxes("rad/s");
+
+                plotChannel(
+                    "Gx", IMUHistoryBuffer::Gx
+                );
+
+                plotChannel(
+                    "Gy", IMUHistoryBuffer::Gy
+                );
+
+                plotChannel(
+                    "Gz", IMUHistoryBuffer::Gz
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Ground truth comparison.
+
+        if (ImGui::CollapsingHeader(
+                "Yaw Rate Comparison")) {
+
+            if (ImPlot::BeginPlot(
+                    "IMU vs ground truth##imu_yaw",
+                    plotSize)) {
+
+                setupAxes("rad/s");
+
+                plotChannel(
+                    "IMU Gz",
+                    IMUHistoryBuffer::Gz
+                );
+
+                plotChannel(
+                    "Ground truth Wz",
+                    IMUHistoryBuffer::GroundTruthWz
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // Four-wheel normal forces.
+
+        if (ImGui::CollapsingHeader(
+                "Tyre Normal Forces")) {
+
+            if (ImPlot::BeginPlot(
+                    "Wheel forces##imu_contacts",
+                    plotSize)) {
+
+                setupAxes("Force (N)");
+
+                plotChannel(
+                    "FL", IMUHistoryBuffer::FLNormal
+                );
+
+                plotChannel(
+                    "FR", IMUHistoryBuffer::FRNormal
+                );
+
+                plotChannel(
+                    "RL", IMUHistoryBuffer::RLNormal
+                );
+
+                plotChannel(
+                    "RR", IMUHistoryBuffer::RRNormal
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+    }
+
+
+
+
+
+    // F1_EKF_VISUALIZATION
+
+    estimation::EKFHistoryBuffer::Snapshot
+        ekfPlotSnapshot;
+
+
+    void DrawEKFPlots()
+    {
+        using History =
+            estimation::EKFHistoryBuffer;
+
+        using Channel = History::Channel;
+
+        if (!liveEKF.enabled()) {
+
+            return;
+        }
+
+        const auto& estimator =
+            liveEKF.estimator();
+
+        const auto& config =
+            estimator.config();
+
+        if (!config.visualization.enabled) {
+
+            return;
+        }
+
+        if (!ImGui::CollapsingHeader(
+                "EKF State Estimation",
+                ImGuiTreeNodeFlags_DefaultOpen
+            )) {
+
+            return;
+        }
+
+        ImGui::PushID("F1_EKF");
+
+        const auto& stats =
+            estimator.statistics();
+
+        const auto& filterStats =
+            estimator.filterStatistics();
+
+        const auto& state =
+            estimator.latestOutput();
+
+
+        // ======================================
+        // Estimator status
+        // ======================================
+
+        ImVec4 statusColor(
+            0.9f, 0.75f, 0.2f, 1.0f
+        );
+
+        if (estimator.status() ==
+            estimation::EstimatorStatus::Running) {
+
+            statusColor = ImVec4(
+                0.2f, 0.85f, 0.3f, 1.0f
+            );
+
+        } else if (estimator.status() ==
+                   estimation::EstimatorStatus::Faulted) {
+
+            statusColor = ImVec4(
+                0.95f, 0.2f, 0.2f, 1.0f
+            );
+        }
+
+        ImGui::TextColored(
+            statusColor,
+            "Status: %s",
+            estimation::LiveEKFIntegration::statusName(
+                estimator.status()
+            )
+        );
+
+        ImGui::TextUnformatted(
+            "Mode: Shadow estimation"
+        );
+
+        ImGui::TextUnformatted(
+            "Controller: Existing ground truth"
+        );
+
+        ImGui::Text(
+            "IMU: %.0f Hz | Output: %.0f Hz",
+            config.timing.predictionFrequency,
+            config.timing.outputFrequency
+        );
+
+        ImGui::Text(
+            "Predictions: %llu",
+            static_cast<unsigned long long>(
+                filterStats.predictionCount
+            )
+        );
+
+        ImGui::Text(
+            "Accepted corrections: %llu",
+            static_cast<unsigned long long>(
+                stats.acceptedWheelCorrections
+            )
+        );
+
+        ImGui::Text(
+            "Gated corrections: %llu",
+            static_cast<unsigned long long>(
+                stats.gatedWheelCorrections
+            )
+        );
+
+        ImGui::Text(
+            "Numerical failures: %llu",
+            static_cast<unsigned long long>(
+                filterStats.numericalFailures
+            )
+        );
+
+        if (!estimator.lastError().empty()) {
+
+            ImGui::TextWrapped(
+                "%s",
+                estimator.lastError().c_str()
+            );
+        }
+
+
+        // ======================================
+        // Latest estimated state
+        // ======================================
+
+        if (state.valid) {
+
+            ImGui::Separator();
+
+            ImGui::Text(
+                "Last output time: %.3f s",
+                state.timestamp
+            );
+
+            ImGui::Text(
+                "Position: %.3f, %.3f m",
+                state.x(),
+                state.y()
+            );
+
+            ImGui::Text(
+                "Yaw: %.5f rad",
+                state.yaw()
+            );
+
+            ImGui::Text(
+                "Vx: %.3f m/s",
+                state.vx()
+            );
+
+            ImGui::Text(
+                "Vy: %.3f m/s",
+                state.vy()
+            );
+
+            ImGui::Text(
+                "Speed: %.3f m/s",
+                state.speed()
+            );
+
+            ImGui::Text(
+                "Bias Ax: %.6f m/s^2",
+                state.biasAx()
+            );
+
+            ImGui::Text(
+                "Bias Ay: %.6f m/s^2",
+                state.biasAy()
+            );
+
+            ImGui::Text(
+                "Bias Gz: %.6f rad/s",
+                state.biasGz()
+            );
+        }
+
+
+        // ======================================
+        // Obtain chronological history
+        // ======================================
+
+        liveEKF.history().snapshot(
+            ekfPlotSnapshot
+        );
+
+        const int count =
+            static_cast<int>(
+                ekfPlotSnapshot.count
+            );
+
+        if (count == 0) {
+
+            ImGui::TextUnformatted(
+                "Waiting for EKF output..."
+            );
+
+            ImGui::PopID();
+
+            return;
+        }
+
+        const double* timestamps =
+            ekfPlotSnapshot.timestamps.data();
+
+        const double endTime =
+            timestamps[count - 1];
+
+        const double startTime =
+            std::max(
+                0.0,
+                endTime - 10.0
+            );
+
+        auto channel = [&](Channel c) {
+
+            return ekfPlotSnapshot
+                .values[c].data();
+        };
+
+
+        // ======================================
+        // Common time-series plot setup
+        // ======================================
+
+        auto beginTimePlot = [&](
+            const char* title,
+            const char* units
+        ) {
+
+            if (!ImPlot::BeginPlot(
+                    title,
+                    ImVec2(-1, 180)
+                )) {
+
+                return false;
+            }
+
+            ImPlot::SetupAxes(
+                "Time (s)",
+                units,
+                ImPlotAxisFlags_None,
+                ImPlotAxisFlags_AutoFit
+            );
+
+            ImPlot::SetupAxisLimits(
+                ImAxis_X1,
+                startTime,
+                std::max(
+                    startTime + 0.01,
+                    endTime
+                ),
+                ImGuiCond_Always
+            );
+
+            return true;
+        };
+
+
+        auto plotChannel = [&](
+            const char* name,
+            Channel c
+        ) {
+
+            ImPlot::PlotLine(
+                name,
+                timestamps,
+                channel(c),
+                count
+            );
+        };
+
+
+        // ======================================
+        // Latest localization errors
+        // ======================================
+
+        const int last = count - 1;
+
+        ImGui::Separator();
+
+        ImGui::Text(
+            "Position error: %.4f m",
+            channel(History::PositionError)[last]
+        );
+
+        ImGui::Text(
+            "Heading error: %.5f rad",
+            channel(History::HeadingError)[last]
+        );
+
+        ImGui::Text(
+            "Vx error: %.4f m/s",
+            channel(History::VelocityXError)[last]
+        );
+
+        ImGui::Text(
+            "Vy error: %.4f m/s",
+            channel(History::VelocityYError)[last]
+        );
+
+
+        // ======================================
+        // Estimated trajectory
+        // ======================================
+
+        if (ImPlot::BeginPlot(
+                "Local Odometry Trajectory",
+                ImVec2(-1, 260),
+                ImPlotFlags_Equal
+            )) {
+
+            ImPlot::SetupAxes(
+                "X (m)",
+                "Y (m)",
+                ImPlotAxisFlags_AutoFit,
+                ImPlotAxisFlags_AutoFit
+            );
+
+            ImPlot::PlotLine(
+                "Ground truth",
+                channel(History::GroundTruthX),
+                channel(History::GroundTruthY),
+                count
+            );
+
+            ImPlot::PlotLine(
+                "EKF estimate",
+                channel(History::PositionX),
+                channel(History::PositionY),
+                count
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Longitudinal velocity
+        // ======================================
+
+        if (beginTimePlot(
+                "Longitudinal Velocity",
+                "Velocity (m/s)"
+            )) {
+
+            plotChannel(
+                "Ground truth Vx",
+                History::GroundTruthVx
+            );
+
+            plotChannel(
+                "Estimated Vx",
+                History::VelocityX
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Lateral velocity
+        // ======================================
+
+        if (beginTimePlot(
+                "Lateral Velocity",
+                "Velocity (m/s)"
+            )) {
+
+            plotChannel(
+                "Ground truth Vy",
+                History::GroundTruthVy
+            );
+
+            plotChannel(
+                "Estimated Vy",
+                History::VelocityY
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Heading
+        // ======================================
+
+        if (beginTimePlot(
+                "Vehicle Heading",
+                "Yaw (rad)"
+            )) {
+
+            plotChannel(
+                "Ground truth yaw",
+                History::GroundTruthYaw
+            );
+
+            plotChannel(
+                "Estimated yaw",
+                History::Heading
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Localization error
+        // ======================================
+
+        if (beginTimePlot(
+                "Position Error",
+                "Error (m)"
+            )) {
+
+            plotChannel(
+                "Position error",
+                History::PositionError
+            );
+
+            ImPlot::EndPlot();
+        }
+
+        if (beginTimePlot(
+                "Heading Error",
+                "Error (rad)"
+            )) {
+
+            plotChannel(
+                "Heading error",
+                History::HeadingError
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Velocity errors
+        // ======================================
+
+        if (beginTimePlot(
+                "Velocity Errors",
+                "Error (m/s)"
+            )) {
+
+            plotChannel(
+                "Vx error",
+                History::VelocityXError
+            );
+
+            plotChannel(
+                "Vy error",
+                History::VelocityYError
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Accelerometer biases
+        // ======================================
+
+        if (beginTimePlot(
+                "Accelerometer Biases",
+                "Bias (m/s^2)"
+            )) {
+
+            plotChannel(
+                "Bias Ax",
+                History::BiasAx
+            );
+
+            plotChannel(
+                "Bias Ay",
+                History::BiasAy
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Gyroscope bias
+        // ======================================
+
+        if (beginTimePlot(
+                "Gyroscope Bias",
+                "Bias (rad/s)"
+            )) {
+
+            plotChannel(
+                "Bias Gz",
+                History::BiasGz
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // State uncertainty
+        // ======================================
+
+        if (beginTimePlot(
+                "Position Uncertainty",
+                "Std. dev. (m)"
+            )) {
+
+            plotChannel(
+                "Sigma X",
+                History::SigmaX
+            );
+
+            plotChannel(
+                "Sigma Y",
+                History::SigmaY
+            );
+
+            ImPlot::EndPlot();
+        }
+
+        if (beginTimePlot(
+                "Velocity Uncertainty",
+                "Std. dev. (m/s)"
+            )) {
+
+            plotChannel(
+                "Sigma Vx",
+                History::SigmaVx
+            );
+
+            plotChannel(
+                "Sigma Vy",
+                History::SigmaVy
+            );
+
+            ImPlot::EndPlot();
+        }
+
+        if (beginTimePlot(
+                "Heading Uncertainty",
+                "Std. dev. (rad)"
+            )) {
+
+            plotChannel(
+                "Sigma yaw",
+                History::SigmaYaw
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Wheel innovations
+        // ======================================
+
+        if (beginTimePlot(
+                "Wheel Measurement Innovations",
+                "Innovation (m/s)"
+            )) {
+
+            plotChannel(
+                "Front left",
+                History::InnovationFL
+            );
+
+            plotChannel(
+                "Front right",
+                History::InnovationFR
+            );
+
+            ImPlot::EndPlot();
+        }
+
+
+        // ======================================
+        // Innovation gating
+        // ======================================
+
+        if (beginTimePlot(
+                "Normalized Innovation Squared",
+                "NIS"
+            )) {
+
+            plotChannel(
+                "Front left NIS",
+                History::NISFL
+            );
+
+            plotChannel(
+                "Front right NIS",
+                History::NISFR
+            );
+
+            if (config.innovationGating.enabled) {
+
+                const double threshold =
+                    config.innovationGating
+                        .nisThreshold;
+
+                const double thresholdX[2] = {
+                    startTime,
+                    std::max(
+                        startTime + 0.01,
+                        endTime
+                    )
+                };
+
+                const double thresholdY[2] = {
+                    threshold,
+                    threshold
+                };
+
+                ImPlot::PlotLine(
+                    "Gating threshold",
+                    thresholdX,
+                    thresholdY,
+                    2
+                );
+            }
+
+            ImPlot::EndPlot();
+        }
+
+        ImGui::PopID();
+    }
+
+
+
+    void DrawWheelEncoderPlots()
+    {
+        if (!ImGui::CollapsingHeader(
+                "Live Wheel Encoder Graphs")) {
+
+            return;
+        }
+
+        if (ImPlot::GetCurrentContext() == nullptr) {
+
+            ImGui::TextUnformatted(
+                "ImPlot context unavailable."
+            );
+
+            return;
+        }
+
+        if (encoderHistory.size() == 0) {
+
+            ImGui::TextUnformatted(
+                "Waiting for encoder measurements..."
+            );
+
+            return;
+        }
+
+        encoderHistory.snapshot(
+            encoderPlotSnapshot
+        );
+
+        using History = WheelEncoderHistoryBuffer;
+
+        const int count =
+            static_cast<int>(
+                encoderPlotSnapshot.count
+            );
+
+        const double latest =
+            encoderHistory.latestTimestamp();
+
+        const double xMax = std::max(
+            History::HistorySeconds,
+            latest
+        );
+
+        const double xMin =
+            xMax - History::HistorySeconds;
+
+        const double* timestamps =
+            encoderPlotSnapshot.timestamps.data();
+
+        const auto& channels =
+            encoderPlotSnapshot.channels;
+
+        ImGui::Text(
+            "History: %d / %zu samples",
+            count,
+            History::Capacity
+        );
+
+        ImGui::TextUnformatted(
+            "Window: 10 seconds (simulation time)"
+        );
+
+        const ImVec2 plotSize(-1, 180);
+
+        constexpr const char* wheelNames[4] = {
+            "FL", "FR", "RL", "RR"
+        };
+
+        constexpr const char* measuredNames[4] = {
+            "FL measured",
+            "FR measured",
+            "RL measured",
+            "RR measured"
+        };
+
+        constexpr const char* referenceNames[4] = {
+            "FL reference",
+            "FR reference",
+            "RL reference",
+            "RR reference"
+        };
+
+
+        // Configure axes consistently.
+
+        auto setupAxes = [&](const char* units) {
+
+            ImPlot::SetupAxes(
+                "Simulation time (s)",
+                units,
+                ImPlotAxisFlags_None,
+                ImPlotAxisFlags_AutoFit
+            );
+
+            ImPlot::SetupAxisLimits(
+                ImAxis_X1,
+                xMin,
+                xMax,
+                ImPlotCond_Always
+            );
+        };
+
+
+        // Plot one channel.
+
+        auto plotChannel = [&](
+            const char* label,
+            int channel) {
+
+            ImPlot::PlotLine(
+                label,
+                timestamps,
+                channels[channel].data(),
+                count
+            );
+        };
+
+
+        // Plot all four wheels for one channel group.
+
+        auto plotFourWheels = [&](int baseChannel) {
+
+            for (int i = 0; i < 4; ++i) {
+
+                plotChannel(
+                    wheelNames[i],
+                    baseChannel + i
+                );
+            }
+        };
+
+
+        // ==========================================
+        // Graph 1: Angular velocity
+        // ==========================================
+
+        if (ImGui::CollapsingHeader(
+                "Wheel Angular Velocity",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Angular velocity##encoder_omega",
+                    plotSize)) {
+
+                setupAxes("rad/s");
+
+                plotFourWheels(
+                    History::AngularVelocity
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // ==========================================
+        // Graph 2: Wheel speed vs reference
+        // ==========================================
+
+        if (ImGui::CollapsingHeader(
+                "Wheel Speed vs Reference",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            if (ImPlot::BeginPlot(
+                    "Rolling velocity##encoder_speed",
+                    plotSize)) {
+
+                setupAxes("m/s");
+
+                for (int i = 0; i < 4; ++i) {
+
+                    plotChannel(
+                        measuredNames[i],
+                        History::WheelSpeed + i
+                    );
+
+                    plotChannel(
+                        referenceNames[i],
+                        History::ReferenceVelocity + i
+                    );
+                }
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // ==========================================
+        // Graph 3: Rolling-speed discrepancy
+        // ==========================================
+
+        if (ImGui::CollapsingHeader(
+                "Rolling-Speed Discrepancy")) {
+
+            if (ImPlot::BeginPlot(
+                    "Measured minus reference##encoder_error",
+                    plotSize)) {
+
+                setupAxes("m/s");
+
+                plotFourWheels(
+                    History::VelocityError
+                );
+
+                ImPlot::EndPlot();
+            }
+        }
+
+
+        // ==========================================
+        // Graph 4: Longitudinal slip estimate
+        // ==========================================
+
+        if (ImGui::CollapsingHeader(
+                "Longitudinal Slip Estimate")) {
+
+            if (ImPlot::BeginPlot(
+                    "Contact-aware slip##encoder_slip",
+                    plotSize)) {
+
+                setupAxes("Slip (%)");
+
+                plotFourWheels(
+                    History::SlipPercent
+                );
+
+                ImPlot::EndPlot();
+            }
+
+            ImGui::TextWrapped(
+                "Slip is unavailable when contact "
+                "is invalid, normal force is zero, "
+                "or reference speed is too low."
+            );
+        }
+    }
+
+    void DrawWheelEncoderTelemetry()
+    {
+        if (!ImGui::CollapsingHeader(
+                "Wheel Encoder Telemetry",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            return;
+        }
+
+        const auto& encoder =
+            sensorManager.latestWheelEncoder();
+
+        ImGui::Text(
+            "Encoder Status: %s",
+
+            !sensorManager.wheelEncoderAvailable()
+                ? "UNAVAILABLE"
+                : encoder.valid ? "ACTIVE" : "WAITING"
+        );
+
+        ImGui::Text(
+            "Target rate: %.1f Hz",
+            sensorManager.wheelEncoderFrequency()
+        );
+
+        ImGui::Text(
+            "Measured rate: %.2f Hz",
+            encoderSampleInterval > 0.0
+                ? 1.0 / encoderSampleInterval
+                : 0.0
+        );
+
+        ImGui::Text(
+            "Sample interval: %.3f ms",
+            encoderSampleInterval * 1000.0
+        );
+
+        ImGui::Text(
+            "Samples: %llu",
+            static_cast<unsigned long long>(
+                sensorManager.wheelEncoderSampleCount())
+        );
+
+        ImGui::Text(
+            "Timestamp: %.3f s",
+            encoder.timestamp
+        );
+
+        ImGui::Separator();
+
+        ImGui::TextUnformatted("Encoder CSV Recording");
+
+        ImGui::Text(
+            "Recording: %s",
+            encoderRecordingError
+                ? "ERROR"
+                : wheelEncoderRecorder.isRecording()
+                    ? "ACTIVE"
+                    : "WAITING"
+        );
+
+        ImGui::Text(
+            "Recorded samples: %llu",
+            static_cast<unsigned long long>(
+                wheelEncoderRecorder.recordedSamples())
+        );
+
+        ImGui::Text(
+            "Recording duration: %.3f s",
+            wheelEncoderRecorder.isRecording()
+                ? encoder.timestamp
+                    - encoderRecordingStartTime
+                : 0.0
+        );
+
+        if (!wheelEncoderRecorder.filename().empty()) {
+
+            ImGui::TextWrapped(
+                "File: %s",
+                wheelEncoderRecorder.filename().c_str()
+            );
+        }
+
+        if (!encoder.valid) {
+            ImGui::Separator();
+            return;
+        }
+
+        ImGui::Separator();
+
+        constexpr const char* wheelNames[4] = {
+            "FL", "FR", "RL", "RR"
+        };
+
+        if (ImGui::BeginTable(
+                "WheelEncoderMeasurements", 4,
+                ImGuiTableFlags_Borders |
+                ImGuiTableFlags_RowBg)) {
+
+            ImGui::TableSetupColumn("Wheel");
+            ImGui::TableSetupColumn("Angle (rad)");
+            ImGui::TableSetupColumn("Omega (rad/s)");
+            ImGui::TableSetupColumn("Speed (m/s)");
+
+            ImGui::TableHeadersRow();
+
+            for (int i = 0; i < 4; ++i) {
+
+                const auto& wheel = encoder.wheels[i];
+
+                ImGui::TableNextRow();
+
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(wheelNames[i]);
+
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("%+.3f", wheel.angularPosition);
+
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%+.3f", wheel.angularVelocity);
+
+                ImGui::TableSetColumnIndex(3);
+                ImGui::Text("%+.3f", wheel.linearVelocity);
+            }
+
+            ImGui::EndTable();
+        }
+
+        const double meanWheelSpeed =
+            (
+                encoder.wheels[0].linearVelocity +
+                encoder.wheels[1].linearVelocity +
+                encoder.wheels[2].linearVelocity +
+                encoder.wheels[3].linearVelocity
+            ) / 4.0;
+
+        ImGui::Separator();
+
+        ImGui::Text(
+            "Mean wheel speed: %+.4f m/s",
+            meanWheelSpeed
+        );
+
+        const bool gtValid =
+            latestEncoderGroundTruth.stateValid &&
+            std::abs(
+                encoder.timestamp -
+                latestEncoderGroundTruth.timestamp
+            ) < 1e-9;
+
+        ImGui::Text(
+            "Ground truth: %s",
+            gtValid ? "AVAILABLE" : "UNAVAILABLE"
+        );
+
+        if (gtValid) {
+
+            const double vx =
+                latestEncoderGroundTruth.linearVelocity.x;
+
+            ImGui::Text(
+                "GT forward speed: %+.4f m/s",
+                vx
+            );
+
+            ImGui::Text(
+                "Mean wheel - GT: %+.4f m/s",
+                meanWheelSpeed - vx
+            );
+        }
+
+        ImGui::TextWrapped(
+            "Wheel speeds use nominal tyre radii. "
+            "Cornering and tyre slip may affect comparison."
+        );
+
+        DrawWheelEncoderPlots();
+        DrawEKFPlots();
+
+        ImGui::Separator();
+    }
+
+    // ==============================================
+    // LiDAR visualization GUI controls
+    // ==============================================
+
+    void DrawLiDARVisualizationControls()
+    {
+        // ==========================================
+        // Validate sensor availability
+        // ==========================================
+
+        if (!sensorManager.lidarAvailable()) {
+
+            return;
+        }
+
+        if (!ImGui::CollapsingHeader(
+                "LiDAR Visualization",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            return;
+        }
+
+        ImGui::PushID("LiDARVisualizationControls");
+
+        // ==========================================
+        // Sensor information
+        // ==========================================
+
+        ImGui::TextUnformatted(
+            "Ouster OS1-64"
+        );
+
+        ImGui::Text(
+            "Acquisition frequency: %.1f Hz",
+            sensorManager.lidarFrequency()
+        );
+
+        ImGui::Text(
+            "Visualization points: %zu",
+            lidarVisualizer.pointCount()
+        );
+
+        ImGui::Text(
+            "Scan sequence: %llu",
+
+            static_cast<unsigned long long>(
+                lidarVisualizer.sequence()
+            )
+        );
+
+        ImGui::Text(
+            "Scan timestamp: %.3f s",
+            lidarVisualizer.timestamp()
+        );
+
+        ImGui::Separator();
+
+        // ==========================================
+        // Enable / disable visualization
+        // ==========================================
+
+        bool visualizationEnabled =
+            lidarVisualizer.isEnabled();
+
+        if (ImGui::Checkbox(
+                "Enable visualization",
+                &visualizationEnabled)) {
+
+            lidarVisualizer.setEnabled(
+                visualizationEnabled
+            );
+
+            if (!visualizationEnabled) {
+
+                // Immediately invalidate the published
+                // point cloud.
+
+                LiDARVisualizationBridge::instance()
+                    .clear();
+            }
+
+            std::printf(
+                "[F1 LIDAR VIS] Visualization: %s\n",
+                visualizationEnabled
+                    ? "ENABLED"
+                    : "DISABLED"
+            );
+        }
+
+        // ==========================================
+        // Colour mode selection
+        // ==========================================
+
+        int colorMode =
+            lidarVisualizer.colorMode() ==
+                LiDARColorMode::Range
+            ? 0
+            : 1;
+
+        const char* colorModes[] = {
+
+            "Range",
+            "Height"
+        };
+
+        if (ImGui::Combo(
+                "Colour mode",
+                &colorMode,
+                colorModes,
+                2)) {
+
+            const LiDARColorMode selectedMode =
+                colorMode == 0
+                    ? LiDARColorMode::Range
+                    : LiDARColorMode::Height;
+
+            lidarVisualizer.setColorMode(
+                selectedMode
+            );
+
+            std::printf(
+                "[F1 LIDAR VIS] Colour mode: %s\n",
+                colorModes[colorMode]
+            );
+        }
+
+        ImGui::Separator();
+
+        // ==========================================
+        // Colour mode description
+        // ==========================================
+
+        if (colorMode == 0) {
+
+            ImGui::TextWrapped(
+                "Range colouring: distance from "
+                "the LiDAR sensor."
+            );
+
+            ImGui::TextDisabled(
+                "Red = Near | Blue = Far"
+            );
+
+        } else {
+
+            ImGui::TextWrapped(
+                "Height colouring: vertical elevation "
+                "in world coordinates."
+            );
+
+            ImGui::TextDisabled(
+                "Red = Low | Blue = High"
+            );
+        }
+
+        // ==========================================
+        // Runtime LiDAR point-size adjustment
+        // ==========================================
+
+        float pointSize = lidarVisualizer.pointSize();
+
+        if (ImGui::SliderFloat(
+                "Point size",
+                &pointSize,
+                1.0f,
+                5.0f,
+                "%.1f px")) {
+
+            lidarVisualizer.setPointSize(pointSize);
+        }
+
+        if (ImGui::Button("Reset Point Size")) {
+
+            lidarVisualizer.setPointSize(2.0f);
+        }
+
+        ImGui::TextDisabled(
+            "Default point size: 2.0 pixels"
+        );
+        ImGui::Separator();
+
+        // ==========================================
+        // Visualization status
+        // ==========================================
+
+        if (visualizationEnabled) {
+
+            ImGui::TextColored(
+                ImVec4(0.2f, 1.0f, 0.3f, 1.0f),
+                "Visualization: ACTIVE"
+            );
+
+        } else {
+
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                "Visualization: DISABLED"
+            );
+        }
+
+        ImGui::TextDisabled(
+            "Colour changes apply on the next scan."
+        );
+
+        ImGui::TextDisabled(
+            "Sensor acquisition remains active."
+        );
+
+        ImGui::PopID();
+    }
+
     void UpdateGui() {
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        if (ImGui::CollapsingHeader(
+                "IMU Telemetry",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+
+            const auto& imu = sensorManager.latestIMU();
+
+            ImGui::Text(
+                "IMU Status: %s",
+                !sensorManager.imuAvailable()
+                    ? "UNAVAILABLE"
+                    : imu.valid ? "ACTIVE" : "WAITING"
+            );
+
+            ImGui::Text(
+                "Target rate: %.1f Hz",
+                sensorManager.imuFrequency()
+            );
+
+            ImGui::Text(
+                "Measured rate: %.2f Hz",
+                imuSampleInterval > 0.0
+                    ? 1.0 / imuSampleInterval
+                    : 0.0
+            );
+
+            ImGui::Text(
+                "Sample interval: %.3f ms",
+                imuSampleInterval * 1000.0
+            );
+
+            ImGui::Text(
+                "Samples: %llu",
+                static_cast<unsigned long long>(
+                    sensorManager.imuSampleCount())
+            );
+
+            ImGui::Text(
+                "Timestamp: %.3f s",
+                imu.timestamp
+            );
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("CSV Recording");
+
+            ImGui::Text(
+                "Recording: %s",
+                imuRecordingError
+                    ? "ERROR"
+                    : imuRecorder.isRecording()
+                        ? "ACTIVE"
+                        : "WAITING"
+            );
+
+            ImGui::Text(
+                "Recorded samples: %llu",
+                static_cast<unsigned long long>(
+                    imuRecorder.recordedSamples())
+            );
+
+            ImGui::Text(
+                "Recording duration: %.3f s",
+                imuRecorder.isRecording()
+                    ? imu.timestamp - imuRecordingStartTime
+                    : 0.0
+            );
+
+            if (!imuRecorder.filename().empty()) {
+
+                ImGui::TextWrapped(
+                    "File: %s",
+                    imuRecorder.filename().c_str()
+                );
+            }
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("Accelerometer (m/s^2)");
+
+            ImGui::Text("Ax: %+.5f", imu.linearAcceleration.x);
+            ImGui::Text("Ay: %+.5f", imu.linearAcceleration.y);
+            ImGui::Text("Az: %+.5f", imu.linearAcceleration.z);
+
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("Gyroscope (rad/s)");
+
+            ImGui::Text("Gx: %+.5f", imu.angularVelocity.x);
+            ImGui::Text("Gy: %+.5f", imu.angularVelocity.y);
+            ImGui::Text("Gz: %+.5f", imu.angularVelocity.z);
+
+            ImGui::Separator();
+
+            ImGui::Text(
+                "Ground truth state: %s",
+                imu.valid &&
+                latestIMUGroundTruth.stateValid &&
+                std::abs(
+                    imu.timestamp -
+                    latestIMUGroundTruth.timestamp
+                ) < 1e-9
+                    ? "AVAILABLE"
+                    : "UNAVAILABLE"
+            );
+
+            ImGui::Text(
+                "Wheel contacts: %s",
+                imu.valid &&
+                latestIMUGroundTruth.contactsValid &&
+                std::abs(
+                    imu.timestamp -
+                    latestIMUGroundTruth.timestamp
+                ) < 1e-9
+                    ? "AVAILABLE"
+                    : "UNAVAILABLE"
+            );
+
+            DrawIMUPlots();
+
+            ImGui::Separator();
+        }
+        DrawWheelEncoderTelemetry();
+
+        // LiDAR visualization controls.
+        DrawLiDARVisualizationControls();
+
         bool autoEnabled = autonomousMode.load();
 
         if (ImGui::Checkbox("Autonomous Driving", &autoEnabled)) {

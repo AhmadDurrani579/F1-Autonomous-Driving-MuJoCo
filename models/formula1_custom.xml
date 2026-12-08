@@ -9,8 +9,15 @@
   </visual>
   <default>
     <joint damping="0.5" armature="0.01" />
-    <geom condim="3" friction="1.2 0.005 0.0001" solref="0.02 1" solimp="0.9 0.95 0.001" />
-  </default>
+    <geom condim="3"
+          friction="1.2 0.005 0.0001"
+          solref="0.02 1"
+          solimp="0.9 0.95 0.001" />
+
+    <default class="ego_vehicle">
+        <geom group="5"/>
+    </default>
+</default>
   <asset>
     <mesh name="chassis_mesh" file="chassis.obj" />
     <mesh name="FL_mesh" file="wheel_FL.obj" />
@@ -89,7 +96,7 @@
     <!-- Secondary fill light -->
     <light name="fill_light" directional="true" pos="-30 20 40" dir="0.4 -0.2 -1" diffuse="0.25 0.30 0.38" specular="0.08 0.08 0.08" castshadow="false" />
     <geom name="ground" type="plane" size="250 250 0.1" friction="1.2 0.005 0.0001" rgba="0.20 0.42 0.19 1" />
-    <body name="chassis" pos="-53.000000 -62.000000 0.01" quat="0.99128037 0 0 -0.13176960">
+    <body name="chassis" pos="-53.000000 -62.000000 0.01" quat="0.99128037 0 0 -0.13176960" childclass="ego_vehicle">
       <geom name="f1color_chassis_022" type="mesh" mesh="f1color_chassis_022" contype="0" conaffinity="0" rgba="0.01000 0.01200 0.01400 1.00000" />
       <geom name="f1color_chassis_021" type="mesh" mesh="f1color_chassis_021" contype="0" conaffinity="0" rgba="0.36000 0.36000 0.37000 1.00000" />
       <geom name="f1color_chassis_020" type="mesh" mesh="f1color_chassis_020" contype="0" conaffinity="0" rgba="0.36000 0.36000 0.37000 1.00000" />
@@ -115,6 +122,19 @@
       <geom name="f1color_chassis_000" type="mesh" mesh="f1color_chassis_000" contype="0" conaffinity="0" rgba="0.80000 0.80000 0.80000 1.00000" />
       <freejoint name="chassis_free" />
       <inertial pos="0 0 0.49" mass="700" diaginertia="500 1800 1900" />
+      <!-- IMU mounting site -->
+      <site name="imu_link"
+        pos="0 0 0.49"
+        size="0.015"
+        rgba="1 0.5 0 1" />
+
+      <site name="lidar_link"
+        type="cylinder"
+        pos="0.5 0 0.8"
+        quat="1 0 0 0"
+        size="0.04 0.03"
+        rgba="0.15 0.15 0.15 1"/>
+
       <geom name="chassis_collision" type="box" pos="0 0 0.49" size="1.75 0.6 0.20" mass="0" contype="1" conaffinity="1" rgba="0 0 0 0" />
       <body name="FL_steer" pos="1.8 0.83 0.36">
         <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01" />
@@ -425,4 +445,30 @@
     <motor name="rear_drive_RL" joint="spin_RL" gear="1" ctrlrange="-500 500" ctrllimited="true" />
     <motor name="rear_drive_RR" joint="spin_RR" gear="1" ctrlrange="-500 500" ctrllimited="true" />
   </actuator>
+
+  <!-- IMU sensors -->
+  <sensor>
+    <accelerometer name="imu_accel" site="imu_link"/>
+    <gyro name="imu_gyro" site="imu_link"/>
+
+    <!-- Front-left wheel encoder -->
+    <jointpos name="encoder_fl_pos" joint="spin_FL"/>
+    <jointvel name="encoder_fl_vel" joint="spin_FL"/>
+
+    <!-- Front-right wheel encoder -->
+    <jointpos name="encoder_fr_pos" joint="spin_FR"/>
+    <jointvel name="encoder_fr_vel" joint="spin_FR"/>
+
+    <!-- Rear-left wheel encoder -->
+    <jointpos name="encoder_rl_pos" joint="spin_RL"/>
+    <jointvel name="encoder_rl_vel" joint="spin_RL"/>
+
+    <!-- Rear-right wheel encoder -->
+    <jointpos name="encoder_rr_pos" joint="spin_RR"/>
+    <jointvel name="encoder_rr_vel" joint="spin_RR"/>
+      <!-- Front steering angle sensors -->
+    <jointpos name="steering_fl_pos" joint="steer_FL"/>
+    <jointpos name="steering_fr_pos" joint="steer_FR"/>
+
+</sensor>
 </mujoco>
