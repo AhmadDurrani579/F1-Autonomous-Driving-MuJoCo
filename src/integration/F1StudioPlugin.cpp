@@ -30,6 +30,9 @@
 #include "visualization/LiDARVisualizationBridge.h"
 #include <mujoco/mujoco.h>
 #include <cstdio>
+#include "visualization/LiDARVisualizer.h"
+#include "visualization/LiDARVisualizationBridge.h"
+#include "perception/LiDARPerception.h"
 
 namespace {
 
@@ -62,6 +65,10 @@ struct F1RacingPlugin {
     SensorManager sensorManager;
     // CPU-side LiDAR point-cloud visualization.
     LiDARVisualizer lidarVisualizer;
+
+    LiDARPerception lidarPerception;
+
+    double perceptionLastLogTime = -1.0;
 
     // F1_LIVE_EKF_INTEGRATION
     estimation::LiveEKFIntegration liveEKF;
@@ -203,6 +210,130 @@ struct F1RacingPlugin {
         return data->geom_xpos[3 * geomId + 2] - verticalRadius;
     }
 
+    void InitializeLiDARPerception()
+    {
+        lidarPerception.reset();
+
+        perceptionLastLogTime = -1.0;
+
+        if (!sensorManager.lidarAvailable()) {
+
+            std::printf(
+                "[F1 PERCEPTION] LiDAR unavailable\n"
+            );
+
+            return;
+        }
+
+        PerceptionConfig config;
+
+        // ROI boundaries in sensor coordinates.
+
+        config.roi.minX = -20.0f;
+        config.roi.maxX = 100.0f;
+
+        config.roi.minY = -20.0f;
+        config.roi.maxY = 20.0f;
+
+        config.roi.minZ = -3.0f;
+        config.roi.maxZ = 5.0f;
+
+        // Voxel dimensions in metres.
+
+        config.voxel.leafSizeX = 0.2f;
+        config.voxel.leafSizeY = 0.2f;
+        config.voxel.leafSizeZ = 0.2f;
+
+        // Ground segmentation configuration.
+        config.ground.distanceThreshold = 0.10;
+        config.ground.maxIterations = 100;
+        config.ground.probability = 0.99;
+        config.ground.maxGroundAngleDeg = 10.0;
+        config.ground.minGroundPoints = 100;
+        config.ground.minGroundRatio = 0.20;
+        config.ground.minGroundHeight = -2.0;
+        config.ground.maxGroundHeight = -0.3;
+        const bool initialized =
+            lidarPerception.initialize(config);
+
+        std::printf(
+            "[F1 PERCEPTION] Initialization: %s\n",
+            initialized ? "SUCCESS" : "FAILED"
+        );
+    }
+
+    void ProcessLiDARPerception(
+        const LiDARData& lidarData)
+    {
+        if (!sensorManager.lidarAvailable() ||
+            !lidarPerception.isInitialized()) {
+
+            return;
+        }
+
+        if (!lidarPerception.process(lidarData)) {
+
+            std::fprintf(
+                stderr,
+                "[F1 PERCEPTION] Processing failed\n"
+            );
+
+            return;
+        }
+
+        const auto& stats =
+            lidarPerception.statistics();
+
+        if (perceptionLastLogTime < 0.0 ||
+            stats.timestamp - perceptionLastLogTime
+                >= 1.0 - 1e-9) {
+
+            std::printf(
+                "[F1 PERCEPTION] "
+                "t=%.3f seq=%llu "
+                "input=%zu "
+                "converted=%zu "
+                "roi=%zu "
+                "voxel=%zu "
+                "ground=%zu "
+                "non_ground=%zu "
+                "ground_ratio=%.2f%% "
+                "ground_detected=%d "
+                "conversion=%.3fms "
+                "roi_time=%.3fms "
+                "voxel_time=%.3fms "
+                "ground_time=%.3fms "
+                "total=%.3fms\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                stats.inputPoints,
+                stats.convertedPoints,
+                stats.roiPoints,
+                stats.voxelPoints,
+                stats.groundPoints,
+                stats.nonGroundPoints,
+
+                stats.groundPercentage,
+
+                stats.groundDetected ? 1 : 0,
+
+                stats.conversionTimeMs,
+                stats.roiTimeMs,
+                stats.voxelTimeMs,
+                stats.groundTimeMs,
+                stats.totalTimeMs
+            );
+
+            perceptionLastLogTime =
+                stats.timestamp;
+        }
+    }
+    
     void RecordSteering100Hz(const mjModel* model, const mjData* data, const char* csvFilename) {
         if (steeringCsvFinished ||
             steerFLQposAdr < 0 || steerFRQposAdr < 0 ||
@@ -742,6 +873,8 @@ struct F1RacingPlugin {
 
         const bool imuReady =
             sensorManager.initialize(model);
+        
+        InitializeLiDARPerception();
 
         liveEKF.initialize(sensorManager);
 
@@ -1476,6 +1609,8 @@ struct F1RacingPlugin {
 
                     const auto& lidarData =
                         sensorManager.latestLiDAR();
+                    
+                    ProcessLiDARPerception(lidarData);
 
                     // Retrieve the sensor pose captured
                     // at the time of LiDAR acquisition.
@@ -1604,6 +1739,8 @@ struct F1RacingPlugin {
                         GroundTruthData{};
                     // Reinitialize sensor acquisition.
                     sensorManager.initialize(model);
+
+                    InitializeLiDARPerception();
                     // Reinitialize state estimation.
                     liveEKF.initialize(sensorManager);
                     // Clear old LiDAR snapshots and
