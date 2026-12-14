@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 
+class LiDARPerception;
+
 enum class LiDARColorMode {
     Range,
     Height
@@ -22,6 +24,18 @@ struct LiDARRenderPoint {
     std::array<float, 4> color{
         1.0f, 1.0f, 1.0f, 1.0f
     };
+};
+
+
+struct LiDARBoundingBox {
+
+    std::uint32_t clusterId = 0;
+
+    std::array<LiDARRenderPoint, 8> corners;
+
+    std::size_t pointCount = 0;
+
+    float distance = 0.0f;
 };
 
 
@@ -42,6 +56,13 @@ public:
         const LiDARScanPose& pose
     );
 
+    // Display processed PCL clusters.
+    bool updateClusters(
+        const LiDARData& measurement,
+        const LiDARScanPose& pose,
+        const LiDARPerception& perception
+    );
+
     void setEnabled(bool enabled);
 
     bool isEnabled() const;
@@ -58,6 +79,22 @@ public:
 
     const std::vector<LiDARRenderPoint>&
     renderPoints() const;
+
+    const std::vector<LiDARBoundingBox>&
+        boundingBoxes() const;
+
+    std::size_t boundingBoxCount() const;
+
+    const std::vector<
+        std::array<LiDARRenderPoint, 8>>&
+        egoVehicleGeometry() const;
+
+    const std::vector<LiDARRenderPoint>&
+        groundSurfaceVertices() const;
+
+    const std::vector<std::uint32_t>&
+        groundSurfaceIndices() const;
+
 
     std::size_t pointCount() const;
 
@@ -90,6 +127,24 @@ private:
 
     std::vector<LiDARRenderPoint>
         renderPoints_;
+
+    std::vector<LiDARBoundingBox>
+        boundingBoxes_;
+
+    std::vector<
+        std::array<LiDARRenderPoint, 8>>
+        egoVehicleGeometry_;
+
+    std::vector<LiDARRenderPoint>
+        groundSurfaceVertices_;
+
+    std::vector<std::uint32_t>
+        groundSurfaceIndices_;
+
+
+    static constexpr std::size_t
+        kMaxBoundingBoxes = 256;
+
 
     LiDARRenderPoint transformPoint(
         const LiDARPoint& point,

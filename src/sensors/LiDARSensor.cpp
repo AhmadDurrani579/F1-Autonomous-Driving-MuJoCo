@@ -1,3 +1,10 @@
+
+#include <thread>
+#include <vector>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include "LiDARSensor.h"
 
 #include <cmath>
@@ -111,6 +118,12 @@ void LiDARSensor::allocateBuffers()
 
 void LiDARSensor::reset()
 {
+
+    for (auto& rayData : parallelRayData_) {
+        rayData.reset();
+    }
+
+
     initialized_ = false;
     latestScanPose_ = LiDARScanPose{};
     model_ = nullptr;
@@ -166,6 +179,22 @@ bool LiDARSensor::configureGeometryFilter(
 {
     // Include every geometry group initially.
     geometryGroups_.fill(1);
+
+    // Optional visual-only geometry exclusion.
+    // Group 2 contains detailed visual meshes.
+    // Physical obstacles remain in groups 0, 1, 3 and 4.
+
+    const char* visualFilter =
+        std::getenv("F1_LIDAR_VISUAL_FILTER");
+
+    if (visualFilter != nullptr &&
+        std::string(visualFilter) == "1") {
+
+        constexpr int visualOnlyGroup = 2;
+
+        geometryGroups_[visualOnlyGroup] = 0;
+    }
+
 
     if (!config_.filtering.excludeEgoVehicle) {
         return true;
@@ -352,20 +381,108 @@ bool LiDARSensor::performRaycasting(mjData* data)
 
     // Perform batch raycasting.
 
-    mj_multiRay(
-        model_,
-        data,
-        origin,
-        worldDirections_.data(),
-        geometryGroups_.data(),
-        1,
-        -1,
-        geometryIds_.data(),
-        rayDistances_.data(),
-        nullptr,
-        static_cast<int>(count),
-        static_cast<mjtNum>(config_.range.maxM)
-    );
+    
+const char* parallelEnv =
+        std::getenv("F1_LIDAR_PARALLEL_RAYS");
+
+    const bool useParallel =
+        parallelEnv &&
+        std::strcmp(parallelEnv, "1") == 0 &&
+        count >= 4;
+
+    auto castBatch = [&](mjData* rayData,
+                         std::size_t begin,
+                         std::size_t end) {
+
+        mj_multiRay(
+            model_,
+            rayData,
+            origin,
+            worldDirections_.data() + 3 * begin,
+            geometryGroups_.data(),
+            1,
+            -1,
+            geometryIds_.data() + begin,
+            rayDistances_.data() + begin,
+            nullptr,
+            static_cast<int>(end - begin),
+            static_cast<mjtNum>(config_.range.maxM)
+        );
+    };
+
+    if (!useParallel) {
+
+        castBatch(data, 0, count);
+
+    } else {
+
+        constexpr std::size_t workers = 4;
+
+        // Allocate private data once per sensor lifecycle.
+
+        for (auto& rayData : parallelRayData_) {
+
+            if (!rayData) {
+                rayData.reset(mj_makeData(model_));
+            }
+
+            if (!rayData) {
+                lastError_ =
+                    "Parallel raycasting allocation failed";
+                return false;
+            }
+
+            // All batches use the identical physics snapshot.
+            mj_copyData(
+                rayData.get(),
+                model_,
+                data
+            );
+        }
+
+        if (sampleCount_ == 0) {
+            std::printf(
+                "[F1 LIDAR PARALLEL] "
+                "workers=4 rays=%zu\n",
+                count
+            );
+        }
+
+        // Each thread writes to a disjoint output range.
+        // jthread provides automatic joining.
+
+        std::vector<std::jthread> threads;
+        threads.reserve(workers - 1);
+
+        for (std::size_t w = 1; w < workers; ++w) {
+
+            const std::size_t begin =
+                count * w / workers;
+
+            const std::size_t end =
+                count * (w + 1) / workers;
+
+            mjData* rayData =
+                parallelRayData_[w - 1].get();
+
+            threads.emplace_back(
+                [&, rayData, begin, end]() {
+                    castBatch(rayData, begin, end);
+                }
+            );
+        }
+
+        // Existing acquisition thread handles batch zero.
+
+        castBatch(data, 0, count / workers);
+
+        // Finish all batches before generating point cloud.
+
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+
 
     return true;
 }

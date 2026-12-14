@@ -1,3 +1,6 @@
+
+#include <array>
+#include <memory>
 #pragma once
 
 #include "LiDARConfig.h"
@@ -13,6 +16,23 @@
 #include <cstddef>
 
 class LiDARSensor {
+
+private:
+
+    struct RayDataDeleter {
+        void operator()(mjData* d) const {
+            if (d) {
+                mj_deleteData(d);
+            }
+        }
+    };
+
+    std::array<
+        std::unique_ptr<mjData, RayDataDeleter>,
+        3
+    > parallelRayData_;
+
+
 public:
     LiDARSensor() = default;
 

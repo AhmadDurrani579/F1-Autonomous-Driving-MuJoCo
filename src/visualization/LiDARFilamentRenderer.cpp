@@ -1,3 +1,8 @@
+#include <array>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <utility>
 #include "LiDARFilamentRenderer.h"
 
 #include <algorithm>
@@ -50,6 +55,20 @@ void releaseLiDARUploadBuffer(void* userData)
         static_cast<LiDARUploadBuffer*>(userData);
 
     delete buffer;
+}
+
+
+struct BoundingBoxUploadBuffer {
+
+    std::vector<LiDARRenderPoint> vertices;
+
+    std::vector<std::uint32_t> indices;
+};
+
+void releaseBoundingBoxUploadBuffer(void* userData)
+{
+    delete static_cast<
+        BoundingBoxUploadBuffer*>(userData);
 }
 
 } // namespace
@@ -327,6 +346,11 @@ void LiDARFilamentRenderer::attachToScene()
 
 void LiDARFilamentRenderer::detachFromScene()
 {
+
+    liveEgoRequested_ = false;
+    hideLiveEgo();
+
+
     if (!attachedToScene_ ||
         !scene_ ||
         !renderable_) {
@@ -348,10 +372,16 @@ void LiDARFilamentRenderer::detachFromScene()
 
 void LiDARFilamentRenderer::reset()
 {
+
+    destroyLiveEgoResources();
+    destroyBoundingBoxResources();
+    destroyGroundSurfaceResources();
+
     // Remove the scene reference before
     // destroying any GPU resources.
 
     detachFromScene();
+    detachBoundingBoxes();
 
     // Destroy renderable before its mesh.
 
@@ -392,6 +422,7 @@ void LiDARFilamentRenderer::reset()
 
     capacity_ = 0;
 
+    scanHistory_.clear();
     pointCount_ = 0;
 
     // Reset scan statistics.
@@ -410,7 +441,8 @@ void LiDARFilamentRenderer::reset()
 // ==============================================
 
 bool LiDARFilamentRenderer::update(
-    const LiDARVisualizer& visualizer)
+    const LiDARVisualizer& visualizer,
+    bool temporal)
 {
     // ==========================================
     // Validate renderer state
@@ -432,9 +464,12 @@ bool LiDARFilamentRenderer::update(
     if (!visualizer.isEnabled()) {
 
         detachFromScene();
+        detachBoundingBoxes();
+        detachGroundSurface();
 
         // Prevent reattaching stale points.
 
+        scanHistory_.clear();
         pointCount_ = 0;
 
         sequence_ = 0;
@@ -464,8 +499,7 @@ bool LiDARFilamentRenderer::update(
     const auto& points =
         visualizer.renderPoints();
 
-    const std::size_t count =
-        points.size();
+    std::size_t count = points.size();
 
     const std::uint64_t newSequence =
         visualizer.sequence();
@@ -481,7 +515,10 @@ bool LiDARFilamentRenderer::update(
         !std::isfinite(newTimestamp)) {
 
         detachFromScene();
+        detachBoundingBoxes();
+        detachGroundSurface();
 
+        scanHistory_.clear();
         pointCount_ = 0;
 
         sequence_ = 0;
@@ -500,7 +537,10 @@ bool LiDARFilamentRenderer::update(
     if (count == 0) {
 
         detachFromScene();
+        detachBoundingBoxes();
+        detachGroundSurface();
 
+        scanHistory_.clear();
         pointCount_ = 0;
 
         sequence_ = newSequence;
@@ -519,7 +559,10 @@ bool LiDARFilamentRenderer::update(
     if (count > capacity_) {
 
         detachFromScene();
+        detachBoundingBoxes();
+        detachGroundSurface();
 
+        scanHistory_.clear();
         pointCount_ = 0;
 
         sequence_ = 0;
@@ -541,7 +584,7 @@ bool LiDARFilamentRenderer::update(
 
     if (newSequence == sequence_ &&
         newTimestamp == timestamp_ &&
-        count == pointCount_) {
+        (temporal || count == pointCount_)) {
 
         attachToScene();
 
@@ -580,11 +623,132 @@ bool LiDARFilamentRenderer::update(
     // Copy valid LiDAR vertices
     // ==========================================
 
+    // Preserve every point in the latest scan.
+
     std::copy(
         points.begin(),
         points.end(),
         uploadBuffer->vertices.begin()
     );
+
+    if (temporal) {
+
+        // Discard history when simulation time
+        // moves backwards or the sensor resets.
+
+        if (newSequence < sequence_ ||
+            newTimestamp < timestamp_) {
+            scanHistory_.clear();
+        }
+
+        // Remove expired world-space measurements.
+
+        while (!scanHistory_.empty() &&
+               newTimestamp -
+               scanHistory_.front().timestamp >
+                   kHistoryMaxAge) {
+
+            scanHistory_.pop_front();
+        }
+
+        // Only use unused GPU capacity.
+        // Never discard current measurements.
+
+        std::size_t remainingHistory =
+            scanHistory_.size();
+
+        for (auto it = scanHistory_.rbegin();
+             it != scanHistory_.rend();
+             ++it) {
+
+            if (count >= capacity_) {
+                break;
+            }
+
+            const auto& previous = it->points;
+
+            const std::size_t available =
+                capacity_ - count;
+
+            const std::size_t budget =
+                std::min(
+                    previous.size(),
+                    available / remainingHistory
+                );
+
+            --remainingHistory;
+
+            if (budget == 0) {
+                continue;
+            }
+
+            const double age =
+                newTimestamp - it->timestamp;
+
+            const float intensity =
+                static_cast<float>(
+                    std::clamp(
+                        1.0 - age / kHistoryMaxAge,
+                        0.15,
+                        0.75
+                    )
+                );
+
+            // Uniformly sample historical points
+            // across the previous scan.
+
+            for (std::size_t i = 0;
+                 i < budget;
+                 ++i) {
+
+                const std::size_t index =
+                    i * previous.size() / budget;
+
+                auto point = previous[index];
+
+                point.color[0] *= intensity;
+                point.color[1] *= intensity;
+                point.color[2] *= intensity;
+
+                uploadBuffer->vertices[count++] =
+                    point;
+            }
+        }
+
+        // Retain the unmodified latest scan
+        // for subsequent visualization updates.
+
+        try {
+            HistoricalScan history;
+
+            history.timestamp = newTimestamp;
+
+            history.points.assign(
+                points.begin(),
+                points.end()
+            );
+
+            scanHistory_.push_back(
+                std::move(history)
+            );
+
+            while (scanHistory_.size() >
+                   kHistoryScans) {
+
+                scanHistory_.pop_front();
+            }
+
+        } catch (...) {
+            scanHistory_.clear();
+        }
+
+    } else {
+
+        // Standard renderer remains single-scan.
+
+        scanHistory_.clear();
+    }
+
 
     // ==========================================
     // Pad unused vertices
@@ -698,6 +862,47 @@ bool LiDARFilamentRenderer::update(
 
     timestamp_ = newTimestamp;
 
+    // Bounding boxes belong to this same scan.
+    // Keep the point cloud operational even if
+    // optional bounding box rendering fails.
+
+    if (!uploadGroundSurface(visualizer)) {
+
+        detachGroundSurface();
+
+        std::fprintf(
+            stderr,
+            "[F1 SOLID GROUND] Upload failed\n"
+        );
+    }
+
+    if (!uploadBoundingBoxes(visualizer)) {
+
+        detachBoundingBoxes();
+
+        std::fprintf(
+            stderr,
+            "[F1 BBOX GPU] Upload failed\n"
+        );
+    }
+
+    if (renderedBoxCount_ > 0 &&
+        (newSequence == 1 ||
+         newSequence % 20 == 1)) {
+
+        std::printf(
+            "[F1 BBOX GPU] scan=%llu "
+            "boxes=%zu vertices=%zu lines=%zu\n",
+            static_cast<unsigned long long>(
+                newSequence
+            ),
+            renderedBoxCount_,
+            renderedBoxCount_ * 8,
+            renderedBoxCount_ * 12
+        );
+    }
+
+
     // ==========================================
     // Attach point cloud to the main scene
     // ==========================================
@@ -729,15 +934,26 @@ bool LiDARFilamentRenderer::update(
 void LiDARFilamentRenderer::setEnabled(
     bool enabled)
 {
+
+    if (!enabled) {
+
+        liveEgoRequested_ = false;
+        hideLiveEgo();
+    }
+
+
     enabled_ = enabled;
 
     if (!enabled_) {
 
         detachFromScene();
+        detachBoundingBoxes();
+        detachGroundSurface();
 
         // Require a fresh upload when rendering
         // is enabled again.
 
+        scanHistory_.clear();
         pointCount_ = 0;
 
         sequence_ = 0;
@@ -842,3 +1058,1217 @@ void LiDARFilamentRenderer::updatePointSize(
     pointSize_ = size;
 }
 
+
+
+// ==============================================
+// F1_BOUNDING_BOX_GPU
+// ==============================================
+
+bool LiDARFilamentRenderer::createBoundingBoxResources()
+{
+    if (boundingBoxMesh_ &&
+        boundingBoxRenderable_) {
+
+        return true;
+    }
+
+    if (!context_ || !scene_) {
+        return false;
+    }
+
+    destroyBoundingBoxResources();
+
+    mjrfMeshConfig config;
+
+    mjrf_defaultMeshConfig(&config);
+
+    config.max_vertices = kBoxVertexCapacity;
+    config.max_indices = kBoxIndexCapacity;
+
+    config.num_attributes = 2;
+
+    config.attributes[0].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_POSITION;
+
+    config.attributes[0].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT3;
+
+    config.attributes[1].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_COLOR;
+
+    config.attributes[1].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT4;
+
+    config.interleaved = true;
+
+    config.index_type = mjINDEX_TYPE_U32;
+
+    config.primitive_type =
+        mjMESH_PRIMITIVE_TYPE_LINES;
+
+    boundingBoxMesh_ =
+        mjrf_createMesh(context_, &config);
+
+    if (!boundingBoxMesh_) {
+        return false;
+    }
+
+    mjrfRenderableParams params;
+
+    mjrf_defaultRenderableParams(&params);
+
+    params.cast_shadow = false;
+    params.receive_shadow = false;
+
+    boundingBoxRenderable_ =
+        mjrf_createRenderable(
+            context_,
+            &params
+        );
+
+    if (!boundingBoxRenderable_) {
+
+        destroyBoundingBoxResources();
+
+        return false;
+    }
+
+    mjrfMaterial material;
+
+    mjrf_defaultMaterial(&material);
+
+    material.color[0] = 1.0f;
+    material.color[1] = 1.0f;
+    material.color[2] = 1.0f;
+    material.color[3] = 1.0f;
+
+    material.decor = false;
+
+    mjrf_setRenderableMaterial(
+        boundingBoxRenderable_,
+        &material
+    );
+
+    const float position[3] = {
+        0.0f, 0.0f, 0.0f
+    };
+
+    const float rotation[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+
+    const float size[3] = {
+        1.0f, 1.0f, 1.0f
+    };
+
+    mjrf_setRenderablePose(
+        boundingBoxRenderable_,
+        position,
+        rotation
+    );
+
+    mjrf_setRenderableSize(
+        boundingBoxRenderable_,
+        size
+    );
+
+    return true;
+}
+
+void LiDARFilamentRenderer::detachBoundingBoxes()
+{
+    if (boundingBoxesAttached_ &&
+        scene_ &&
+        boundingBoxRenderable_) {
+
+        mjrf_removeSceneRenderable(
+            scene_,
+            boundingBoxRenderable_
+        );
+    }
+
+    boundingBoxesAttached_ = false;
+    renderedBoxCount_ = 0;
+}
+
+void LiDARFilamentRenderer::destroyBoundingBoxResources()
+{
+    detachBoundingBoxes();
+
+    if (boundingBoxRenderable_) {
+
+        mjrf_destroyRenderable(
+            boundingBoxRenderable_
+        );
+
+        boundingBoxRenderable_ = nullptr;
+    }
+
+    if (boundingBoxMesh_) {
+
+        mjrf_destroyMesh(
+            boundingBoxMesh_
+        );
+
+        boundingBoxMesh_ = nullptr;
+    }
+
+    boundingBoxIndicesInitialized_ = false;
+}
+
+// ==============================================
+// Upload bounding box corners and line indices
+// ==============================================
+
+bool LiDARFilamentRenderer::uploadBoundingBoxes(
+    const LiDARVisualizer& visualizer)
+{
+    const auto& boxes =
+        visualizer.boundingBoxes();
+
+
+    const auto& ego =
+        visualizer.egoVehicleGeometry();
+
+    const char* liveEgo =
+        std::getenv("F1_LIDAR_LIVE_EGO");
+
+    const bool liveEgoEnabled =
+        liveEgo &&
+        std::strcmp(liveEgo, "1") == 0;
+
+    liveEgoRequested_ = false;
+
+    if (liveEgoEnabled &&
+        enabled_ &&
+        visualizer.isEnabled() &&
+        !ego.empty()) {
+
+        liveEgoRequested_ =
+            uploadLiveEgoGeometry();
+    }
+
+    if (!liveEgoRequested_) {
+
+        hideLiveEgo();
+    }
+
+    if (!enabled_ ||
+        !visualizer.isEnabled() ||
+        (boxes.empty() &&
+         (ego.empty() || liveEgoRequested_))) {
+
+        detachBoundingBoxes();
+
+        return true;
+    }
+
+    const std::size_t obstacleCount =
+        std::min(
+            boxes.size(),
+            kBoxCapacity
+        );
+
+    const std::size_t egoCount =
+        liveEgoRequested_
+            ? 0
+            : std::min(
+                ego.size(),
+                kEgoComponentCapacity
+            );
+
+    const std::size_t count =
+        obstacleCount + egoCount;
+
+    if (!createBoundingBoxResources()) {
+
+        detachBoundingBoxes();
+
+        return false;
+    }
+
+    static constexpr std::uint32_t edges[24] = {
+
+        // Bottom rectangle.
+        0, 1, 1, 2,
+        2, 3, 3, 0,
+
+        // Top rectangle.
+        4, 5, 5, 6,
+        6, 7, 7, 4,
+
+        // Vertical edges.
+        0, 4, 1, 5,
+        2, 6, 3, 7
+    };
+
+    std::unique_ptr<BoundingBoxUploadBuffer> buffer;
+
+    try {
+
+        buffer =
+            std::make_unique<
+                BoundingBoxUploadBuffer>();
+
+        buffer->vertices.resize(
+            kBoxVertexCapacity
+        );
+
+        for (std::size_t i = 0;
+             i < obstacleCount; ++i) {
+
+            std::copy(
+                boxes[i].corners.begin(),
+                boxes[i].corners.end(),
+                buffer->vertices.begin() + i * 8
+            );
+        }
+
+        for (std::size_t i = 0;
+             i < egoCount; ++i) {
+
+            std::copy(
+                ego[i].begin(),
+                ego[i].end(),
+                buffer->vertices.begin() +
+                    (obstacleCount + i) * 8
+            );
+        }
+
+        // Pad unused GPU vertices without
+        // expanding the computed scene bounds.
+
+        std::fill(
+            buffer->vertices.begin() + count * 8,
+            buffer->vertices.end(),
+            buffer->vertices[count * 8 - 1]
+        );
+
+        // Index topology is constant.
+
+        if (!boundingBoxIndicesInitialized_) {
+
+            buffer->indices.resize(
+                kBoxIndexCapacity
+            );
+
+            for (std::size_t i = 0;
+                 i < kLineBoxCapacity; ++i) {
+
+                const auto base =
+                    static_cast<std::uint32_t>(
+                        i * 8
+                    );
+
+                for (std::size_t j = 0;
+                     j < 24; ++j) {
+
+                    buffer->indices[i * 24 + j] =
+                        base + edges[j];
+                }
+            }
+        }
+
+    } catch (...) {
+
+        detachBoundingBoxes();
+
+        return false;
+    }
+
+    mjrfMeshData data;
+
+    mjrf_defaultMeshData(&data);
+
+    data.num_vertices = kBoxVertexCapacity;
+
+    data.vertices[0] =
+        buffer->vertices.data();
+
+    if (!boundingBoxIndicesInitialized_) {
+
+        data.num_indices = kBoxIndexCapacity;
+
+        data.indices = buffer->indices.data();
+
+    } else {
+
+        data.num_indices = 0;
+
+        data.indices = nullptr;
+    }
+
+    data.compute_bounds = true;
+
+    // Preserve upload memory until completion.
+
+    data.release =
+        &releaseBoundingBoxUploadBuffer;
+
+    data.user_data = buffer.release();
+
+    mjrf_uploadMesh(
+        boundingBoxMesh_,
+        &data
+    );
+
+    boundingBoxIndicesInitialized_ = true;
+
+    // Activate exactly 24 indices per box.
+
+    mjrf_setRenderableMesh(
+        boundingBoxRenderable_,
+        boundingBoxMesh_,
+        0,
+        static_cast<int>(count * 24)
+    );
+
+    if (!boundingBoxesAttached_) {
+
+        mjrf_addSceneRenderable(
+            scene_,
+            boundingBoxRenderable_
+        );
+
+        boundingBoxesAttached_ = true;
+    }
+
+    renderedBoxCount_ = obstacleCount;
+
+    return true;
+}
+
+
+bool LiDARFilamentRenderer::createGroundSurfaceResources()
+{
+    if (groundSurfaceMesh_ &&
+        groundSurfaceRenderable_) {
+
+        return true;
+    }
+
+    if (!context_ || !scene_) {
+        return false;
+    }
+
+    destroyGroundSurfaceResources();
+
+    mjrfMeshConfig config;
+
+    mjrf_defaultMeshConfig(&config);
+
+    config.max_vertices = kGroundVertexCapacity;
+    config.max_indices = kGroundIndexCapacity;
+
+    config.num_attributes = 2;
+
+    config.attributes[0].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_POSITION;
+
+    config.attributes[0].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT3;
+
+    config.attributes[1].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_COLOR;
+
+    config.attributes[1].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT4;
+
+    config.interleaved = true;
+
+    config.index_type = mjINDEX_TYPE_U32;
+
+    config.primitive_type =
+        mjMESH_PRIMITIVE_TYPE_TRIANGLES;
+
+    groundSurfaceMesh_ =
+        mjrf_createMesh(context_, &config);
+
+    if (!groundSurfaceMesh_) {
+        return false;
+    }
+
+    mjrfRenderableParams params;
+
+    mjrf_defaultRenderableParams(&params);
+
+    params.cast_shadow = false;
+    params.receive_shadow = false;
+
+    groundSurfaceRenderable_ =
+        mjrf_createRenderable(
+            context_,
+            &params
+        );
+
+    if (!groundSurfaceRenderable_) {
+
+        destroyGroundSurfaceResources();
+
+        return false;
+    }
+
+    mjrfMaterial material;
+
+    mjrf_defaultMaterial(&material);
+
+    material.color[0] = 1.0f;
+    material.color[1] = 1.0f;
+    material.color[2] = 1.0f;
+    material.color[3] = 1.0f;
+
+    material.decor = false;
+
+    // Explicit solid ground material marker.
+    material.point_size = 4.9375f;
+
+    mjrf_setRenderableMaterial(
+        groundSurfaceRenderable_,
+        &material
+    );
+
+    const float position[3] = {
+        0.0f, 0.0f, 0.0f
+    };
+
+    const float rotation[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+
+    const float size[3] = {
+        1.0f, 1.0f, 1.0f
+    };
+
+    mjrf_setRenderablePose(
+        groundSurfaceRenderable_,
+        position,
+        rotation
+    );
+
+    mjrf_setRenderableSize(
+        groundSurfaceRenderable_,
+        size
+    );
+
+    return true;
+}
+
+void LiDARFilamentRenderer::detachGroundSurface()
+{
+    if (groundSurfaceAttached_ &&
+        scene_ &&
+        groundSurfaceRenderable_) {
+
+        mjrf_removeSceneRenderable(
+            scene_,
+            groundSurfaceRenderable_
+        );
+    }
+
+    groundSurfaceAttached_ = false;
+    renderedGroundTriangleCount_ = 0;
+}
+
+void LiDARFilamentRenderer::destroyGroundSurfaceResources()
+{
+    detachGroundSurface();
+
+    if (groundSurfaceRenderable_) {
+
+        mjrf_destroyRenderable(
+            groundSurfaceRenderable_
+        );
+
+        groundSurfaceRenderable_ = nullptr;
+    }
+
+    if (groundSurfaceMesh_) {
+
+        mjrf_destroyMesh(
+            groundSurfaceMesh_
+        );
+
+        groundSurfaceMesh_ = nullptr;
+    }
+
+
+}
+
+namespace {
+
+struct SolidGroundUploadBuffer
+{
+    std::vector<LiDARRenderPoint> vertices;
+
+    std::vector<std::uint32_t> indices;
+};
+
+void releaseSolidGroundUploadBuffer(
+    void* userData)
+{
+    delete static_cast<
+        SolidGroundUploadBuffer*
+    >(userData);
+}
+
+} // namespace
+
+
+bool LiDARFilamentRenderer::uploadGroundSurface(
+    const LiDARVisualizer& visualizer)
+{
+    // Explicit runtime opt-in.
+
+    const char* enabled =
+        std::getenv("F1_LIDAR_SOLID_GROUND");
+
+    if (!enabled ||
+        std::strcmp(enabled, "1") != 0) {
+
+        detachGroundSurface();
+
+        renderedGroundTriangleCount_ = 0;
+
+        return true;
+    }
+
+    const auto& vertices =
+        visualizer.groundSurfaceVertices();
+
+    const auto& indices =
+        visualizer.groundSurfaceIndices();
+
+    // An unavailable ground estimate is normal.
+    // Remove stale geometry without treating
+    // it as a renderer failure.
+
+    if (!enabled_ ||
+        !visualizer.isEnabled() ||
+        vertices.empty() ||
+        indices.empty()) {
+
+        detachGroundSurface();
+
+        renderedGroundTriangleCount_ = 0;
+
+        return true;
+    }
+
+    // Validate geometry and allocated capacity.
+
+    if (!context_ ||
+        !scene_ ||
+        vertices.size() > kGroundVertexCapacity ||
+        indices.size() > kGroundIndexCapacity ||
+        indices.size() % 3 != 0) {
+
+        detachGroundSurface();
+
+        return false;
+    }
+
+    for (const auto& vertex : vertices) {
+
+        if (!std::isfinite(vertex.x) ||
+            !std::isfinite(vertex.y) ||
+            !std::isfinite(vertex.z)) {
+
+            detachGroundSurface();
+
+            return false;
+        }
+    }
+
+    for (const auto index : indices) {
+
+        if (index >= vertices.size()) {
+
+            detachGroundSurface();
+
+            return false;
+        }
+    }
+
+    // Persistent allocation, independent
+    // from the point cloud and bounding boxes.
+
+    if (!groundSurfaceMesh_ ||
+        !groundSurfaceRenderable_) {
+
+        destroyGroundSurfaceResources();
+
+        if (!createGroundSurfaceResources()) {
+
+            destroyGroundSurfaceResources();
+
+            return false;
+        }
+    }
+
+    using Clock =
+        std::chrono::steady_clock;
+
+    const auto start = Clock::now();
+
+    auto buffer =
+        std::make_unique<
+            SolidGroundUploadBuffer
+        >();
+
+    // Preserve the validated fixed-capacity
+    // strategy used by our existing renderer.
+
+    buffer->vertices.assign(
+        vertices.begin(),
+        vertices.end()
+    );
+
+    buffer->vertices.resize(
+        kGroundVertexCapacity,
+        vertices.back()
+    );
+
+    buffer->indices.assign(
+        indices.begin(),
+        indices.end()
+    );
+
+    buffer->indices.resize(
+        kGroundIndexCapacity,
+        0
+    );
+
+    mjrfMeshData data;
+
+    mjrf_defaultMeshData(&data);
+
+    data.num_vertices =
+        kGroundVertexCapacity;
+
+    data.vertices[0] =
+        buffer->vertices.data();
+
+    data.num_indices =
+        kGroundIndexCapacity;
+
+    data.indices =
+        buffer->indices.data();
+
+    data.compute_bounds = true;
+
+    data.release =
+        &releaseSolidGroundUploadBuffer;
+
+    data.user_data =
+        buffer.release();
+
+    mjrf_uploadMesh(
+        groundSurfaceMesh_,
+        &data
+    );
+
+    // Render only the reconstructed triangles,
+    // not the padded buffer entries.
+
+    mjrf_setRenderableMesh(
+        groundSurfaceRenderable_,
+        groundSurfaceMesh_,
+        0,
+        static_cast<int>(indices.size())
+    );
+
+    if (!groundSurfaceAttached_) {
+
+        mjrf_addSceneRenderable(
+            scene_,
+            groundSurfaceRenderable_
+        );
+
+        groundSurfaceAttached_ = true;
+    }
+
+    renderedGroundTriangleCount_ =
+        indices.size() / 3;
+
+    const double uploadMs =
+        std::chrono::duration<
+            double, std::milli
+        >(Clock::now() - start).count();
+
+    const auto seq =
+        visualizer.sequence();
+
+    if (seq == 1 || seq % 20 == 1) {
+
+        std::printf(
+            "[F1 SOLID GROUND] "
+            "scan=%llu vertices=%zu "
+            "triangles=%zu upload=%.3fms\n",
+
+            static_cast<unsigned long long>(
+                seq
+            ),
+
+            vertices.size(),
+
+            renderedGroundTriangleCount_,
+
+            uploadMs
+        );
+    }
+
+    return true;
+}
+
+
+bool LiDARFilamentRenderer::createLiveEgoResources()
+{
+    if (liveEgoMesh_ &&
+        liveEgoRenderable_) {
+
+        return true;
+    }
+
+    if (!context_ || !scene_) {
+        return false;
+    }
+
+    destroyLiveEgoResources();
+
+    mjrfMeshConfig config;
+
+    mjrf_defaultMeshConfig(&config);
+
+    config.max_vertices = kLiveEgoVertexCapacity;
+    config.max_indices = kLiveEgoIndexCapacity;
+
+    config.num_attributes = 2;
+
+    config.attributes[0].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_POSITION;
+
+    config.attributes[0].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT3;
+
+    config.attributes[1].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_COLOR;
+
+    config.attributes[1].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT4;
+
+    config.interleaved = true;
+
+    config.index_type = mjINDEX_TYPE_U32;
+
+    config.primitive_type =
+        mjMESH_PRIMITIVE_TYPE_LINES;
+
+    liveEgoMesh_ =
+        mjrf_createMesh(context_, &config);
+
+    if (!liveEgoMesh_) {
+        return false;
+    }
+
+    mjrfRenderableParams params;
+
+    mjrf_defaultRenderableParams(&params);
+
+    params.cast_shadow = false;
+    params.receive_shadow = false;
+
+    liveEgoRenderable_ =
+        mjrf_createRenderable(
+            context_,
+            &params
+        );
+
+    if (!liveEgoRenderable_) {
+
+        destroyLiveEgoResources();
+
+        return false;
+    }
+
+    mjrfMaterial material;
+
+    mjrf_defaultMaterial(&material);
+
+    material.color[0] = 1.0f;
+    material.color[1] = 1.0f;
+    material.color[2] = 1.0f;
+    material.color[3] = 1.0f;
+
+    material.decor = false;
+
+    mjrf_setRenderableMaterial(
+        liveEgoRenderable_,
+        &material
+    );
+
+    const float position[3] = {
+        0.0f, 0.0f, 0.0f
+    };
+
+    const float rotation[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+
+    const float size[3] = {
+        1.0f, 1.0f, 1.0f
+    };
+
+    mjrf_setRenderablePose(
+        liveEgoRenderable_,
+        position,
+        rotation
+    );
+
+    mjrf_setRenderableSize(
+        liveEgoRenderable_,
+        size
+    );
+
+    return true;
+}
+
+bool LiDARFilamentRenderer::uploadLiveEgoGeometry()
+{
+    if (liveEgoGeometryUploaded_) {
+
+        return true;
+    }
+
+    if (!createLiveEgoResources()) {
+
+        return false;
+    }
+
+    auto buffer =
+        std::make_unique<
+            BoundingBoxUploadBuffer>();
+
+    buffer->vertices.reserve(
+        kLiveEgoVertexCapacity
+    );
+
+    buffer->indices.reserve(
+        kLiveEgoIndexCapacity
+    );
+
+    static constexpr std::uint32_t edges[24] = {
+
+        0, 1, 1, 2,
+        2, 3, 3, 0,
+
+        4, 5, 5, 6,
+        6, 7, 7, 4,
+
+        0, 4, 1, 5,
+        2, 6, 3, 7
+    };
+
+    const auto addEgoComponent = [&](
+        float x0, float x1,
+        float y0, float y1,
+        float z0, float z1,
+        const std::array<float, 4>& color)
+    {
+        const float coordinates[8][3] = {
+
+            {x0, y0, z0},
+            {x1, y0, z0},
+            {x1, y1, z0},
+            {x0, y1, z0},
+
+            {x0, y0, z1},
+            {x1, y0, z1},
+            {x1, y1, z1},
+            {x0, y1, z1}
+        };
+
+        const auto base =
+            static_cast<std::uint32_t>(
+                buffer->vertices.size()
+            );
+
+        for (const auto& coordinate :
+             coordinates) {
+
+            LiDARRenderPoint vertex{};
+
+            // Chassis coordinates -> LiDAR frame.
+            //
+            // Preserve the original mounting
+            // offset used in LiDARVisualizer.
+
+            vertex.x =
+                coordinate[0] - 0.5f;
+
+            vertex.y =
+                coordinate[1];
+
+            vertex.z =
+                coordinate[2] - 0.8f;
+
+            vertex.color = color;
+
+            buffer->vertices.push_back(
+                vertex
+            );
+        }
+
+        for (const auto edge : edges) {
+
+            buffer->indices.push_back(
+                base + edge
+            );
+        }
+    };
+
+    const std::array<float, 4> bodyColor = {
+        0.80f, 0.88f, 1.0f, 1.0f
+    };
+
+    const std::array<float, 4> wingColor = {
+        0.25f, 0.65f, 1.0f, 1.0f
+    };
+
+    const std::array<float, 4> wheelColor = {
+        0.50f, 0.55f, 0.60f, 1.0f
+    };
+
+    // Main chassis.
+    addEgoComponent(
+        -1.75f, 0.95f,
+        -0.48f, 0.48f,
+        0.16f, 0.78f,
+        bodyColor
+    );
+
+    // Front nose.
+    addEgoComponent(
+        0.95f, 2.30f,
+        -0.20f, 0.20f,
+        0.20f, 0.47f,
+        bodyColor
+    );
+
+    // Front wing.
+    addEgoComponent(
+        2.25f, 2.65f,
+        -0.98f, 0.98f,
+        0.10f, 0.23f,
+        wingColor
+    );
+
+    // Rear wing.
+    addEgoComponent(
+        -2.55f, -2.10f,
+        -0.85f, 0.85f,
+        0.85f, 1.05f,
+        wingColor
+    );
+
+    // Front wheels.
+    for (float y : {-0.83f, 0.83f}) {
+
+        addEgoComponent(
+            1.80f - 0.36f,
+            1.80f + 0.36f,
+            y - 0.15f,
+            y + 0.15f,
+            0.0f, 0.72f,
+            wheelColor
+        );
+    }
+
+    // Rear wheels.
+    for (float y : {-0.80f, 0.80f}) {
+
+        addEgoComponent(
+            -1.80f - 0.36f,
+            -1.80f + 0.36f,
+            y - 0.20f,
+            y + 0.20f,
+            0.0f, 0.72f,
+            wheelColor
+        );
+    }
+
+    if (buffer->vertices.size() !=
+            kLiveEgoVertexCapacity ||
+
+        buffer->indices.size() !=
+            kLiveEgoIndexCapacity) {
+
+        destroyLiveEgoResources();
+
+        return false;
+    }
+
+    mjrfMeshData data;
+
+    mjrf_defaultMeshData(&data);
+
+    data.num_vertices =
+        kLiveEgoVertexCapacity;
+
+    data.vertices[0] =
+        buffer->vertices.data();
+
+    data.num_indices =
+        kLiveEgoIndexCapacity;
+
+    data.indices =
+        buffer->indices.data();
+
+    data.compute_bounds = true;
+
+    data.release =
+        &releaseBoundingBoxUploadBuffer;
+
+    data.user_data =
+        buffer.release();
+
+    mjrf_uploadMesh(
+        liveEgoMesh_,
+        &data
+    );
+
+    mjrf_setRenderableMesh(
+        liveEgoRenderable_,
+        liveEgoMesh_,
+        0,
+        static_cast<int>(
+            kLiveEgoIndexCapacity
+        )
+    );
+
+    liveEgoGeometryUploaded_ = true;
+
+    std::printf(
+        "[F1 LIVE EGO] "
+        "Persistent mesh uploaded: "
+        "vertices=64 indices=192\n"
+    );
+
+    return true;
+}
+
+
+void LiDARFilamentRenderer::hideLiveEgo()
+{
+    if (liveEgoAttached_ &&
+        scene_ &&
+        liveEgoRenderable_) {
+
+        mjrf_removeSceneRenderable(
+            scene_,
+            liveEgoRenderable_
+        );
+    }
+
+    liveEgoAttached_ = false;
+}
+
+
+void LiDARFilamentRenderer::destroyLiveEgoResources()
+{
+    hideLiveEgo();
+
+    if (liveEgoRenderable_) {
+
+        mjrf_destroyRenderable(
+            liveEgoRenderable_
+        );
+
+        liveEgoRenderable_ = nullptr;
+    }
+
+    if (liveEgoMesh_) {
+
+        mjrf_destroyMesh(
+            liveEgoMesh_
+        );
+
+        liveEgoMesh_ = nullptr;
+    }
+
+    liveEgoGeometryUploaded_ = false;
+
+    liveEgoRequested_ = false;
+}
+
+
+void LiDARFilamentRenderer::updateEgoPose(
+    const mjtNum* position,
+    const mjtNum* rotation)
+{
+    if (!initialized_ ||
+        !enabled_ ||
+        !liveEgoRequested_ ||
+        !liveEgoGeometryUploaded_ ||
+        !liveEgoRenderable_ ||
+        !scene_ ||
+        !position ||
+        !rotation) {
+
+        hideLiveEgo();
+
+        return;
+    }
+
+    float p[3];
+    float r[9];
+
+    for (int i = 0; i < 3; ++i) {
+
+        if (!std::isfinite(position[i])) {
+
+            hideLiveEgo();
+            return;
+        }
+
+        p[i] =
+            static_cast<float>(position[i]);
+    }
+
+    for (int i = 0; i < 9; ++i) {
+
+        if (!std::isfinite(rotation[i])) {
+
+            hideLiveEgo();
+            return;
+        }
+
+        r[i] =
+            static_cast<float>(rotation[i]);
+    }
+
+    // Transform only the ego vehicle.
+    // The environment remains fixed in world
+    // coordinates at the captured scan pose.
+
+    mjrf_setRenderablePose(
+        liveEgoRenderable_,
+        p,
+        r
+    );
+
+    if (!liveEgoAttached_) {
+
+        mjrf_addSceneRenderable(
+            scene_,
+            liveEgoRenderable_
+        );
+
+        liveEgoAttached_ = true;
+    }
+}

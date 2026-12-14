@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <utility>
 
 bool SensorManager::initialize(const mjModel* model)
 {
@@ -64,6 +66,40 @@ bool SensorManager::initialize(const mjModel* model)
 
         lidarPeriod_ =
             lidarConfig.scanning.scanPeriod();
+
+        const char* asyncMode =
+            std::getenv("F1_LIDAR_ASYNC");
+
+        if (asyncMode &&
+            std::string(asyncMode) == "1") {
+
+            lidarAsyncEnabled_ =
+                lidarWorker_.start(
+                    model,
+                    lidarConfig,
+                    lidarError
+                );
+
+            if (!lidarAsyncEnabled_) {
+                std::fprintf(
+                    stderr,
+                    "[F1 LIDAR ASYNC] Startup failed: %s\\n",
+                    lidarError.c_str()
+                );
+
+                // Avoid silently returning to blocking mode.
+                lidar_.reset();
+                lidarPeriod_ = 0.0;
+            } else {
+                std::printf(
+                    "[F1 LIDAR ASYNC] Worker started\\n"
+                );
+            }
+        } else {
+            std::printf(
+                "[F1 LIDAR] Synchronous mode\\n"
+            );
+        }
 
         std::printf(
             "[F1 LIDAR] Initialized: "
@@ -299,6 +335,15 @@ bool SensorManager::update(
 
 void SensorManager::reset()
 {
+    lidarWorker_.stop();
+
+    lidarAsyncEnabled_ = false;
+    lidarSubmitted_ = 0;
+    lidarSkipped_ = 0;
+
+    latestLiDARPose_ = LiDARScanPose{};
+    lidarLastError_.clear();
+
     imu_.reset();
 
     wheelEncoder_.reset();
@@ -389,6 +434,28 @@ bool SensorManager::updateLiDAR(
     // Initialize clock or detect simulation reset
     // ==========================================
 
+    if (lidarAsyncEnabled_ &&
+        lidarClockInitialized_ &&
+        sensorTimestamp <
+            lastLiDARUpdateTime_ - epsilon) {
+
+        // Discard all work from the previous timeline.
+        lidarWorker_.stop();
+
+        // Require the existing plugin reinitialization path.
+        lidarAsyncEnabled_ = false;
+        lidar_.reset();
+        latestLiDAR_ = LiDARData{};
+        latestLiDARPose_ = LiDARScanPose{};
+
+        std::fprintf(
+            stderr,
+            "[F1 LIDAR ASYNC] Clock reset; reinitialize sensors\\n"
+        );
+
+        return false;
+    }
+
     if (!lidarClockInitialized_ ||
         sensorTimestamp <
             lastLiDARUpdateTime_ - epsilon) {
@@ -409,6 +476,100 @@ bool SensorManager::updateLiDAR(
     }
 
     lastLiDARUpdateTime_ = sensorTimestamp;
+
+    // ==========================================
+    // Asynchronous LiDAR acquisition
+    // ==========================================
+
+    if (lidarAsyncEnabled_) {
+
+        LiDARWorker::Result completed;
+
+        if (lidarWorker_.tryTake(completed)) {
+
+            if (completed.valid &&
+                completed.pose.valid) {
+
+                latestLiDAR_ =
+                    std::move(completed.measurement);
+
+                latestLiDARPose_ = completed.pose;
+
+                latestLiDAR_.sequence =
+                    ++lidarSampleCount_;
+
+                lidarLastError_.clear();
+                lidarUpdated_ = true;
+
+                if (lidarSampleCount_ % 10 == 1) {
+
+                    const double ageMs =
+                        1000.0 * (
+                            sensorTimestamp -
+                            latestLiDAR_.timestamp
+                        );
+
+                    std::printf(
+                        "[F1 LIDAR ASYNC] "
+                        "t=%.6f samples=%llu "
+                        "points=%zu acquisition=%.3f ms "
+                        "age_sim=%.3f ms "
+                        "submitted=%llu skipped=%llu\\n",
+
+                        latestLiDAR_.timestamp,
+
+                        static_cast<unsigned long long>(
+                            lidarSampleCount_),
+
+                        latestLiDAR_.validPoints,
+
+                        latestLiDAR_.acquisitionTimeMs,
+
+                        ageMs,
+
+                        static_cast<unsigned long long>(
+                            lidarSubmitted_),
+
+                        static_cast<unsigned long long>(
+                            lidarSkipped_)
+                    );
+                }
+
+            } else {
+                lidarLastError_ = completed.error;
+
+                std::fprintf(
+                    stderr,
+                    "[F1 LIDAR ASYNC] Invalid scan: %s\\n",
+                    lidarLastError_.c_str()
+                );
+            }
+        }
+
+        // Schedule using simulation time.
+        // Skip missed deadlines rather than queue old scans.
+
+        if (sensorTimestamp + epsilon >= nextLiDARTime_) {
+
+            do {
+                nextLiDARTime_ += lidarPeriod_;
+            } while (
+                nextLiDARTime_ <= sensorTimestamp + epsilon
+            );
+
+            if (lidarWorker_.submit(
+                    data, sensorTimestamp)) {
+
+                ++lidarSubmitted_;
+
+            } else {
+
+                ++lidarSkipped_;
+            }
+        }
+
+        return lidarUpdated_;
+    }
 
     // ==========================================
     // Check independent LiDAR schedule
@@ -442,6 +603,8 @@ bool SensorManager::updateLiDAR(
             latestLiDAR_
         )) {
 
+        lidarLastError_ = lidar_.lastError();
+
         std::fprintf(
             stderr,
             "[F1 LIDAR] Acquisition failed: %s\n",
@@ -450,6 +613,9 @@ bool SensorManager::updateLiDAR(
 
         return false;
     }
+
+    latestLiDARPose_ = lidar_.latestScanPose();
+    lidarLastError_.clear();
 
     latestLiDAR_.sequence =
         ++lidarSampleCount_;

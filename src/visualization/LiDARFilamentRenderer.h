@@ -1,3 +1,4 @@
+#include <deque>
 #pragma once
 
 #include "LiDARVisualizer.h"
@@ -39,7 +40,8 @@ public:
     // Upload a new point cloud.
 
     bool update(
-        const LiDARVisualizer& visualizer
+        const LiDARVisualizer& visualizer,
+        bool temporal = false
     );
 
     // Visualization controls.
@@ -62,7 +64,28 @@ public:
 
     double uploadTimeMs() const;
 
+    // F1_LIVE_EGO_GPU
+
+    void updateEgoPose(
+        const mjtNum* position,
+        const mjtNum* rotation
+    );
+
+    void hideLiveEgo();
+
 private:
+
+    // F1_TEMPORAL_LIDAR
+    struct HistoricalScan {
+        double timestamp = 0.0;
+        std::vector<LiDARRenderPoint> points;
+    };
+
+    std::deque<HistoricalScan> scanHistory_;
+
+    static constexpr std::size_t kHistoryScans = 2;
+    static constexpr double kHistoryMaxAge = 0.30;
+
 
     // Borrowed MuJoCo rendering resources.
 
@@ -75,6 +98,95 @@ private:
     mjrfMesh* mesh_ = nullptr;
 
     mjrfRenderable* renderable_ = nullptr;
+
+    // F1_BOUNDING_BOX_GPU
+    static constexpr std::size_t
+        kBoxCapacity = 256;
+
+    static constexpr std::size_t
+        kEgoComponentCapacity = 8;
+
+    static constexpr std::size_t
+        kLineBoxCapacity =
+            kBoxCapacity + kEgoComponentCapacity;
+
+    static constexpr std::size_t
+        kBoxVertexCapacity = kLineBoxCapacity * 8;
+
+    static constexpr std::size_t
+        kBoxIndexCapacity = kLineBoxCapacity * 24;
+
+    mjrfMesh* boundingBoxMesh_ = nullptr;
+
+    mjrfRenderable* boundingBoxRenderable_ = nullptr;
+
+    bool boundingBoxesAttached_ = false;
+
+    bool boundingBoxIndicesInitialized_ = false;
+
+    std::size_t renderedBoxCount_ = 0;
+
+    bool createBoundingBoxResources();
+
+    bool uploadBoundingBoxes(
+        const LiDARVisualizer& visualizer
+    );
+
+    void detachBoundingBoxes();
+
+    void destroyBoundingBoxResources();
+
+    static constexpr std::size_t
+        kLiveEgoVertexCapacity = 64;
+
+    static constexpr std::size_t
+        kLiveEgoIndexCapacity = 192;
+
+    mjrfMesh* liveEgoMesh_ = nullptr;
+
+    mjrfRenderable*
+        liveEgoRenderable_ = nullptr;
+
+    bool liveEgoAttached_ = false;
+
+    bool liveEgoGeometryUploaded_ = false;
+
+    bool liveEgoRequested_ = false;
+
+    bool createLiveEgoResources();
+
+    bool uploadLiveEgoGeometry();
+
+    void destroyLiveEgoResources();
+
+    // F1_SOLID_GROUND_GPU
+
+    static constexpr std::size_t
+        kGroundVertexCapacity = 12870;
+
+    static constexpr std::size_t
+        kGroundIndexCapacity = 75570;
+
+    mjrfMesh* groundSurfaceMesh_ = nullptr;
+
+    mjrfRenderable*
+        groundSurfaceRenderable_ = nullptr;
+
+    bool groundSurfaceAttached_ = false;
+
+    std::size_t
+        renderedGroundTriangleCount_ = 0;
+
+    bool createGroundSurfaceResources();
+
+    bool uploadGroundSurface(
+        const LiDARVisualizer& visualizer
+    );
+
+    void detachGroundSurface();
+
+    void destroyGroundSurfaceResources();
+
 
     // Rendering state.
 

@@ -5,6 +5,7 @@
 #include "SteeringSensor.h"
 #include "VehicleGeometry.h"
 #include "LiDARSensor.h"
+#include "LiDARWorker.h"
 
 class SensorManager {
 public:
@@ -127,12 +128,12 @@ public:
     }
 
     const std::string& lidarLastError() const {
-        return lidar_.lastError();
+        return lidarLastError_;
     }
 
     const LiDARScanPose& latestLiDARScanPose() const
     {
-        return lidar_.latestScanPose();
+        return latestLiDARPose_;
     }
 
     const LiDARConfig& lidarConfig() const
@@ -179,6 +180,15 @@ private:
     LiDARSensor lidar_;
 
     LiDARData latestLiDAR_;
+    LiDARScanPose latestLiDARPose_;
+    std::string lidarLastError_;
+
+    bool lidarAsyncEnabled_ = false;
+
+    std::uint64_t lidarSubmitted_ = 0;
+    std::uint64_t lidarSkipped_ = 0;
+
+    LiDARWorker lidarWorker_;
 
     // ==========================================
     // LiDAR scheduling

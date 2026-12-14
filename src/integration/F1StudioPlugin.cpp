@@ -3,6 +3,8 @@
 #include "../sensors/WheelEncoderRecorder.h"
 #include "../sensors/WheelEncoderHistoryBuffer.h"
 #include <chrono>
+#include <cstdlib>
+#include <string>
 #include "studio/ux/plugin.h"
 #include "imgui.h"
 #include "implot.h"
@@ -26,6 +28,8 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <vector>
+#include <cstring>
 #include "visualization/LiDARVisualizer.h"
 #include "visualization/LiDARVisualizationBridge.h"
 #include <mujoco/mujoco.h>
@@ -53,6 +57,8 @@ struct F1RacingPlugin {
     int steerFRDofAdr = -1;
     // Model GEOM IDs used to isolate front-tyre / ground contact only.
     int groundGeomId = -1;
+    std::vector<bool> roadGeomMask;
+    int roadGeomCount = 0;
     int frontLeftCollisionGeomId = -1;
     int frontRightCollisionGeomId = -1;
     int motorRL = -1;
@@ -253,6 +259,22 @@ struct F1RacingPlugin {
         config.ground.minGroundRatio = 0.20;
         config.ground.minGroundHeight = -2.0;
         config.ground.maxGroundHeight = -0.3;
+
+        // Euclidean obstacle clustering.
+        config.clustering.tolerance = 0.5;
+        config.clustering.minClusterSize = 5;
+        config.clustering.maxClusterSize = 10000;
+
+        std::printf(
+            "[F1 CLUSTER CONFIG] "
+            "tolerance=%.2f m "
+            "min_points=%d "
+            "max_points=%d\n",
+            config.clustering.tolerance,
+            config.clustering.minClusterSize,
+            config.clustering.maxClusterSize
+        );
+
         const bool initialized =
             lidarPerception.initialize(config);
 
@@ -263,7 +285,8 @@ struct F1RacingPlugin {
     }
 
     void ProcessLiDARPerception(
-        const LiDARData& lidarData)
+        const LiDARData& lidarData,
+        const LiDARScanPose& lidarPose)
     {
         if (!sensorManager.lidarAvailable() ||
             !lidarPerception.isInitialized()) {
@@ -271,7 +294,25 @@ struct F1RacingPlugin {
             return;
         }
 
-        if (!lidarPerception.process(lidarData)) {
+        
+BoundaryTrackingPose trackingPose{};
+
+        trackingPose.position =
+            lidarPose.position;
+
+        trackingPose.rotation =
+            lidarPose.rotation;
+
+        trackingPose.timestamp =
+            lidarPose.timestamp;
+
+        trackingPose.valid =
+            lidarPose.valid;
+
+        if (!lidarPerception.process(
+                lidarData,
+                trackingPose
+            )) {
 
             std::fprintf(
                 stderr,
@@ -283,6 +324,397 @@ struct F1RacingPlugin {
 
         const auto& stats =
             lidarPerception.statistics();
+
+        // F1_HYBRID_CORRIDOR_TELEMETRY
+
+        if (lidarPerception.isHybridCorridorActive()) {
+
+            const auto& hybrid =
+                lidarPerception.getHybridCorridorStatistics();
+
+            const auto& mesh =
+                lidarPerception.getHybridCorridor();
+
+            std::printf(
+
+                "[F1 HYBRID CORRIDOR] "
+
+                "t=%.3f seq=%llu "
+
+                "source=%s "
+
+                "stable_valid=%d map_valid=%d valid=%d "
+
+                "stable_coverage=%.3fm "
+
+                "map_coverage=%.3fm "
+
+                "selected_coverage=%.3fm "
+
+                "ratio=%.3f confidence=%.3f "
+
+                "oldest_ms=%.3f "
+
+                "confirmation=%zu "
+
+                "switched=%d switches=%zu fallback=%d "
+
+                "vertices=%zu triangles=%zu "
+
+                "processing=%.3fms reason=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                HybridCorridorSelector::sourceName(
+                    hybrid.selected
+                ),
+
+                hybrid.stableValid ? 1 : 0,
+
+                hybrid.mapValid ? 1 : 0,
+
+                hybrid.outputValid ? 1 : 0,
+
+                hybrid.stableCoverage,
+
+                hybrid.mapCoverage,
+
+                hybrid.selectedCoverage,
+
+                hybrid.coverageRatio,
+
+                hybrid.mapConfidence,
+
+                hybrid.mapOldestAge * 1000.0,
+
+                hybrid.confirmationCount,
+
+                hybrid.switched ? 1 : 0,
+
+                hybrid.totalSwitches,
+
+                hybrid.fallback ? 1 : 0,
+
+                mesh.vertices.size(),
+
+                mesh.indices.size() / 3,
+
+                lidarPerception.getHybridProcessingMs(),
+
+                hybrid.reason
+            );
+        }
+
+        // F1_BEAM_SEARCH_TELEMETRY
+
+        if (lidarPerception.isPersistentCorridorMapActive()) {
+
+            const auto& beam =
+                lidarPerception.getCorridorMapResult().statistics;
+
+            std::printf(
+
+                "[F1 MAP BEAM SEARCH] "
+
+                "t=%.3f seq=%llu "
+
+                "seed_candidates=%zu seeds=%zu "
+
+                "expanded=%zu generated=%zu pruned=%zu "
+
+                "peak_beam=%zu score=%.3f "
+
+                "sections=%zu coverage=%.3fm "
+
+                "geometry_rejected=%zu "
+
+                "obstacle_rejected=%zu "
+
+                "overlap_rejected=%zu "
+
+                "processing=%.3fms "
+
+                "valid=%d stop=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                beam.seedCandidates,
+
+                beam.seedsEvaluated,
+
+                beam.hypothesesExpanded,
+
+                beam.hypothesesGenerated,
+
+                beam.hypothesesPruned,
+
+                beam.peakBeamWidth,
+
+                beam.selectedScore,
+
+                beam.selectedSections,
+
+                beam.forwardCoverage,
+
+                beam.geometryRejected,
+
+                beam.obstacleRejected,
+
+                beam.overlapRejected,
+
+                beam.processingTimeMs,
+
+                beam.valid ? 1 : 0,
+
+                beam.stopReason
+            );
+        }
+
+        // F1_PERSISTENT_MAP_TELEMETRY
+
+        if (lidarPerception.isPersistentCorridorMapActive()) {
+
+            const auto& map =
+                lidarPerception.getPersistentCorridorMapStatistics();
+
+            const auto& validation =
+                lidarPerception.getCorridorMapValidationStatistics();
+
+            const auto& extraction =
+                lidarPerception.getCorridorMapResult().statistics;
+
+            const auto& selection =
+                lidarPerception.getCorridorSelectionStatistics();
+
+            const double stableCoverage =
+                lidarPerception.getStabilizedCorridorCoverage();
+
+            const auto& stableMesh =
+                lidarPerception.getStabilizedCorridor();
+
+            std::printf(
+
+                "[F1 PERSISTENT MAP] "
+
+                "t=%.3f seq=%llu "
+
+                "input=%zu accepted=%zu "
+
+                "inserted=%zu updated=%zu "
+
+                "stored=%zu expired=%zu pruned=%zu "
+
+                "validated=%zu fresh=%zu historical=%zu "
+
+                "low_confidence=%zu contradicted=%zu removed=%zu "
+
+                "sections=%zu fresh_sections=%zu historical_sections=%zu "
+
+                "fresh_coverage=%.3fm stable_coverage=%.3fm "
+
+                "map_coverage=%.3fm gain=%.3fm "
+
+                "vertices=%zu triangles=%zu "
+
+                "min_width=%.3fm max_width=%.3fm "
+
+                "oldest_ms=%.3f confidence=%.3f "
+
+                "candidate_tests=%zu geometry_rejected=%zu "
+
+                "obstacle_rejected=%zu overlap_rejected=%zu "
+
+                "map_ms=%.3f validation_ms=%.3f "
+
+                "extraction_ms=%.3f total_ms=%.3f "
+
+                "stable_valid=%d valid=%d "
+
+                "stop=%s mode=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                map.inputSections,
+                map.acceptedSections,
+
+                map.inserted,
+                map.updated,
+
+                map.storedSections,
+                map.expired,
+                map.pruned,
+
+                validation.accepted,
+                validation.freshAccepted,
+                validation.historicalAccepted,
+
+                validation.lowConfidence,
+                validation.contradicted,
+
+                lidarPerception.getMapRemovedSections(),
+
+                extraction.selectedSections,
+                extraction.freshSections,
+                extraction.historicalSections,
+
+                selection.selectedCoverage,
+
+                stableCoverage,
+
+                extraction.forwardCoverage,
+
+                extraction.forwardCoverage -
+                    stableCoverage,
+
+                extraction.vertices,
+                extraction.triangles,
+
+                extraction.minWidth,
+                extraction.maxWidth,
+
+                extraction.oldestAge * 1000.0,
+
+                extraction.meanConfidence,
+
+                extraction.candidateTests,
+                extraction.geometryRejected,
+
+                extraction.obstacleRejected,
+                extraction.overlapRejected,
+
+                map.processingTimeMs,
+
+                validation.processingTimeMs,
+
+                extraction.processingTimeMs,
+
+                lidarPerception.getMapTotalProcessingMs(),
+
+                stableMesh.statistics.valid ? 1 : 0,
+
+                extraction.valid ? 1 : 0,
+
+                extraction.stopReason,
+
+                map.mode
+            );
+        }
+
+
+        // F1_STABLE_CORRIDOR_PER_SCAN_TELEMETRY
+
+        if (lidarPerception.isCorridorStabilizationActive()) {
+
+            const auto& selection =
+                lidarPerception.getCorridorSelectionStatistics();
+
+            const auto& smoothing =
+                lidarPerception.getCorridorStabilizationStatistics();
+
+            const auto& persistence =
+                lidarPerception.getCorridorPersistenceStatistics();
+
+            const auto& stableMesh =
+                lidarPerception.getStabilizedCorridor();
+
+            std::printf(
+
+                "[F1 STABLE CORRIDOR] "
+
+                "t=%.3f seq=%llu "
+
+                "source=%s switched=%d switches=%zu "
+
+                "fresh_valid=%d output_valid=%d "
+
+                "fresh_coverage=%.3fm "
+
+                "output_coverage=%.3fm "
+
+                "vertices=%zu triangles=%zu "
+
+                "matched=%zu smoothed=%zu "
+
+                "held_sections=%zu held_triangles=%zu "
+
+                "historical_only=%d extended=%d "
+
+                "age_ms=%.3f contradictions=%zu "
+
+                "expired=%d smoothing_ms=%.3f "
+
+                "selection_reason=%s mode=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                CorridorHysteresisSelector::sourceName(
+                    selection.selected
+                ),
+
+                selection.switched ? 1 : 0,
+
+                selection.totalSwitches,
+
+                lidarPerception.isFreshCorridorValid()
+                    ? 1 : 0,
+
+                stableMesh.statistics.valid
+                    ? 1 : 0,
+
+                selection.selectedCoverage,
+
+                lidarPerception
+                    .getStabilizedCorridorCoverage(),
+
+                stableMesh.vertices.size(),
+
+                stableMesh.indices.size() / 3,
+
+                smoothing.matchedSections,
+
+                smoothing.smoothedSections,
+
+                persistence.heldSections,
+
+                persistence.heldTriangles,
+
+                persistence.historicalOnly
+                    ? 1 : 0,
+
+                persistence.extended
+                    ? 1 : 0,
+
+                persistence.age * 1000.0,
+
+                persistence.contradictionPoints,
+
+                persistence.expired
+                    ? 1 : 0,
+
+                smoothing.processingTimeMs,
+
+                selection.reason,
+
+                persistence.mode
+            );
+        }
+
 
         if (perceptionLastLogTime < 0.0 ||
             stats.timestamp - perceptionLastLogTime
@@ -329,11 +761,651 @@ struct F1RacingPlugin {
                 stats.totalTimeMs
             );
 
+
+            // F1_CLUSTERING_TELEMETRY
+
+            std::printf(
+                "[F1 CLUSTERING] "
+                "t=%.3f seq=%llu "
+                "input=%zu "
+                "clusters=%zu "
+                "clustered=%zu "
+                "unclustered=%zu "
+                "processing=%.3fms "
+                "valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                stats.nonGroundPoints,
+                stats.clusterCount,
+                stats.clusteredPoints,
+                stats.unclusteredPoints,
+                stats.clusteringTimeMs,
+                stats.clusteringValid ? 1 : 0
+            );
+
+            if (stats.clusteringValid) {
+
+                const auto& clusters =
+                    lidarPerception.getClusters();
+
+                // Sort pointers only.
+                // Do not modify original cluster IDs.
+
+                std::vector<const ObstacleCluster*>
+                    nearest;
+
+                nearest.reserve(clusters.size());
+
+                for (const auto& cluster : clusters) {
+                    nearest.push_back(&cluster);
+                }
+
+                const std::size_t count =
+                    std::min<std::size_t>(
+                        nearest.size(), 5
+                    );
+
+                std::partial_sort(
+                    nearest.begin(),
+                    nearest.begin() + count,
+                    nearest.end(),
+
+                    [](const ObstacleCluster* a,
+                       const ObstacleCluster* b) {
+
+                        return a->distance <
+                               b->distance;
+                    }
+                );
+
+                for (std::size_t i = 0;
+                     i < count;
+                     ++i) {
+
+                    const auto& obstacle =
+                        *nearest[i];
+
+                    std::printf(
+                        "[F1 OBSTACLE] "
+                        "t=%.3f seq=%llu "
+                        "rank=%zu id=%u "
+                        "points=%zu "
+                        "centroid=(%.3f,%.3f,%.3f) "
+                        "dimensions=(%.3f,%.3f,%.3f) "
+                        "distance=%.3fm\n",
+
+                        stats.timestamp,
+
+                        static_cast<unsigned long long>(
+                            stats.sequence
+                        ),
+
+                        i + 1,
+
+                        static_cast<unsigned int>(
+                            obstacle.id
+                        ),
+
+                        obstacle.pointCount,
+
+                        obstacle.centroid.x(),
+                        obstacle.centroid.y(),
+                        obstacle.centroid.z(),
+
+                        obstacle.dimensions.x(),
+                        obstacle.dimensions.y(),
+                        obstacle.dimensions.z(),
+
+                        obstacle.distance
+                    );
+                }
+            }
+
+            // F1_GROUND_SURFACE_TELEMETRY
+
+            const auto& surfaceStats =
+                lidarPerception.getGroundSurface().statistics;
+
+            const double observedCoverage =
+                100.0 *
+                static_cast<double>(
+                    surfaceStats.observedCells
+                ) /
+                GroundSurfaceReconstructor::kCellCount;
+
+            const double coverage =
+                100.0 *
+                static_cast<double>(
+                    surfaceStats.observedCells +
+                    surfaceStats.interpolatedCells
+                ) /
+                GroundSurfaceReconstructor::kCellCount;
+
+            std::printf(
+                "[F1 GROUND SURFACE] "
+                "t=%.3f seq=%llu "
+                "input=%zu observed=%zu "
+                "interpolated=%zu unknown=%zu "
+                "vertices=%zu triangles=%zu "
+                "observed_coverage=%.2f%% "
+                "coverage=%.2f%% "
+                "processing=%.3fms valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                surfaceStats.inputPoints,
+                surfaceStats.observedCells,
+                surfaceStats.interpolatedCells,
+                surfaceStats.unknownCells,
+                surfaceStats.vertices,
+                surfaceStats.triangles,
+
+                observedCoverage,
+                coverage,
+                surfaceStats.processingTimeMs,
+                surfaceStats.valid ? 1 : 0
+            );
+
+            // F1_ROAD_CORRIDOR_TELEMETRY
+
+            const auto& corridorStats =
+                lidarPerception.getRoadCorridor().statistics;
+
+            std::printf(
+                "[F1 ROAD CORRIDOR] "
+                "t=%.3f seq=%llu "
+                "input=%zu candidates=%zu "
+                "left=%zu right=%zu "
+                "paired=%zu connected=%zu "
+                "min_width=%.3fm max_width=%.3fm "
+                "forward=%.3fm "
+                "vertices=%zu triangles=%zu "
+                "processing=%.3fms valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                corridorStats.inputPoints,
+                corridorStats.candidatePoints,
+
+                corridorStats.leftObserved,
+                corridorStats.rightObserved,
+
+                corridorStats.pairedSections,
+                corridorStats.connectedSections,
+
+                corridorStats.minWidth,
+                corridorStats.maxWidth,
+                corridorStats.forwardCoverage,
+
+                corridorStats.vertices,
+                corridorStats.triangles,
+
+                corridorStats.processingTimeMs,
+
+                corridorStats.valid ? 1 : 0
+            );
+
+            // F1_TEMPORAL_BOUNDARY_TELEMETRY
+
+            const auto& trackingStats =
+                lidarPerception
+                    .getBoundaryTrackingStatistics();
+
+            std::printf(
+                "[F1 BOUNDARY TRACKING] "
+                "t=%.3f seq=%llu "
+                "history=%zu stored=%zu projected=%zu "
+                "historical_left=%zu historical_right=%zu "
+                "recovered_left=%zu recovered_right=%zu "
+                "rejected=%zu valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                trackingStats.historyFrames,
+                trackingStats.storedMeasurements,
+                trackingStats.projectedMeasurements,
+
+                trackingStats.historicalLeft,
+                trackingStats.historicalRight,
+
+                trackingStats.recoveredLeft,
+                trackingStats.recoveredRight,
+
+                trackingStats.rejectedAssociations,
+
+                trackingStats.valid ? 1 : 0
+            );
+
+            // F1_CURVED_CORRIDOR_TELEMETRY
+
+            const auto& curvedStats =
+                lidarPerception.getCurvedCorridor();
+
+            const auto& cartStats =
+                lidarPerception.getRoadCorridor().statistics;
+
+            std::printf(
+                "[F1 CURVED CORRIDOR] "
+                "t=%.3f seq=%llu "
+                "candidates=%zu sections=%zu "
+                "cartesian_forward=%.3fm "
+                "curved_forward=%.3fm "
+                "min_width=%.3fm max_width=%.3fm "
+                "curvature=%.5f "
+                "vertices=%zu triangles=%zu "
+                "processing=%.3fms "
+                "cartesian_valid=%d curved_valid=%d "
+                "selected=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                curvedStats.candidatePoints,
+                curvedStats.sections.size(),
+
+                cartStats.forwardCoverage,
+                curvedStats.forwardCoverage,
+
+                curvedStats.minWidth,
+                curvedStats.maxWidth,
+
+                curvedStats.maxCurvature,
+
+                curvedStats.mesh.vertices.size(),
+                curvedStats.mesh.indices.size() / 3,
+
+                curvedStats.processingTimeMs,
+
+                cartStats.valid ? 1 : 0,
+                curvedStats.valid ? 1 : 0,
+
+                lidarPerception.isCurvedCorridorSelected()
+                    ? "CURVED"
+                    : "CARTESIAN"
+            );
+
+            // F1_CURVED_TEMPORAL_TELEMETRY
+
+            const auto& baseline =
+                lidarPerception.getCurvedBaseline();
+
+            const auto& fused =
+                lidarPerception.getCurvedCorridor();
+
+            const auto& history =
+                lidarPerception.getCurvedHistoryStatistics();
+
+            const auto& cart =
+                lidarPerception.getRoadCorridor().statistics;
+
+            const char* selectedMode = "CARTESIAN";
+
+            if (lidarPerception.isCurvedCorridorSelected()) {
+
+                selectedMode =
+                    baseline.valid &&
+                    (!fused.valid ||
+                     baseline.forwardCoverage >
+                         fused.forwardCoverage)
+                    ? "CURVED_BASELINE"
+                    : "CURVED_TEMPORAL";
+            }
+
+            std::printf(
+
+                "[F1 CURVED TEMPORAL] "
+                "t=%.3f seq=%llu "
+                "history_frames=%zu "
+                "stored=%zu projected=%zu "
+                "recovered_left=%zu "
+                "recovered_right=%zu "
+                "expanded_searches=%zu "
+                "cartesian=%.3fm "
+                "baseline=%.3fm "
+                "fused=%.3fm "
+                "gain=%.3fm "
+                "sections=%zu "
+                "baseline_stop=%s "
+                "fused_stop=%s "
+                "baseline_ms=%.3f "
+                "fused_ms=%.3f "
+                "baseline_valid=%d "
+                "fused_valid=%d "
+                "selected=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                history.frames,
+                history.stored,
+                history.projected,
+
+                fused.recoveredLeft,
+                fused.recoveredRight,
+                fused.expandedSearches,
+
+                cart.forwardCoverage,
+                baseline.forwardCoverage,
+                fused.forwardCoverage,
+
+                fused.forwardCoverage -
+                    baseline.forwardCoverage,
+
+                fused.sections.size(),
+
+                baseline.stopReason,
+                fused.stopReason,
+
+                baseline.processingTimeMs,
+                fused.processingTimeMs,
+
+                baseline.valid ? 1 : 0,
+                fused.valid ? 1 : 0,
+
+                selectedMode
+            );
+
+            // F1_MULTI_HEADING_TELEMETRY
+
+            const auto& headingStats =
+                lidarPerception.getCurvedCorridor();
+
+            std::printf(
+
+                "[F1 MULTI HEADING] "
+                "t=%.3f seq=%llu "
+                "trials=%zu valid_trials=%zu "
+                "recovered=%d offset=%.1fdeg "
+                "before=%.3fm after=%.3fm "
+                "gain=%.3fm "
+                "search_ms=%.3f "
+                "total_ms=%.3f "
+                "stop=%s valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                headingStats.headingTrials,
+
+                headingStats.headingValidTrials,
+
+                headingStats.headingRecovered
+                    ? 1 : 0,
+
+                headingStats.headingOffsetDeg,
+
+                headingStats.headingBaselineCoverage,
+
+                headingStats.forwardCoverage,
+
+                headingStats.headingCoverageGain,
+
+                headingStats.headingSearchTimeMs,
+
+                headingStats.processingTimeMs,
+
+                headingStats.stopReason,
+
+                headingStats.valid ? 1 : 0
+            );
+
+            // F1_CONTINUOUS_HEADING_TELEMETRY
+
+            const auto& continuousStats =
+                lidarPerception.getCurvedCorridor();
+
+            std::printf(
+
+                "[F1 CONTINUOUS HEADING] "
+                "t=%.3f seq=%llu "
+                "rounds=%zu accepted=%zu "
+                "trials=%zu valid_trials=%zu "
+                "before=%.3fm after=%.3fm "
+                "gain=%.3fm "
+                "sections=%zu "
+                "total_ms=%.3f "
+                "stop=%s valid=%d\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                continuousStats.headingRecoveryRounds,
+
+                continuousStats.headingAcceptedCorrections,
+
+                continuousStats.headingTrials,
+
+                continuousStats.headingValidTrials,
+
+                continuousStats.headingBaselineCoverage,
+
+                continuousStats.forwardCoverage,
+
+                continuousStats.headingCoverageGain,
+
+                continuousStats.sections.size(),
+
+                continuousStats.processingTimeMs,
+
+                continuousStats.stopReason,
+
+                continuousStats.valid ? 1 : 0
+            );
+
+            // F1_SPLINE_CORRIDOR_TELEMETRY
+
+            const auto& splineStats =
+                lidarPerception.getSplineCorridor();
+
+            const auto& splineCurved =
+                lidarPerception.getCurvedCorridor();
+
+            const auto& splineCartesian =
+                lidarPerception.getRoadCorridor()
+                    .statistics;
+
+            std::printf(
+
+                "[F1 SPLINE CORRIDOR] "
+
+                "t=%.3f seq=%llu "
+
+                "candidates=%zu cells=%zu "
+
+                "left_points=%zu right_points=%zu "
+
+                "left_trace=%.3fm right_trace=%.3fm "
+
+                "left_fit=%.3fm right_fit=%.3fm "
+
+                "left_rms=%.3fm right_rms=%.3fm "
+
+                "left_max_error=%.3fm "
+                "right_max_error=%.3fm "
+
+                "sections=%zu "
+
+                "cartesian=%.3fm "
+                "curved=%.3fm "
+                "spline=%.3fm "
+
+                "gain=%.3fm "
+
+                "min_width=%.3fm max_width=%.3fm "
+
+                "tracing_ms=%.3f "
+
+                "fitting_ms=%.3f "
+
+                "pairing_ms=%.3f "
+
+                "total_ms=%.3f "
+
+                "left_stop=%s right_stop=%s "
+
+                "left_fit_stop=%s right_fit_stop=%s "
+
+                "stop=%s valid=%d selected=%s\n",
+
+                stats.timestamp,
+
+                static_cast<unsigned long long>(
+                    stats.sequence
+                ),
+
+                splineStats.traces.candidatePoints,
+
+                splineStats.traces.occupiedCells,
+
+                splineStats.traces.left.points.size(),
+
+                splineStats.traces.right.points.size(),
+
+                splineStats.traces.left.length,
+
+                splineStats.traces.right.length,
+
+                splineStats.leftSpline.length,
+
+                splineStats.rightSpline.length,
+
+                splineStats.leftSpline.rmsError,
+
+                splineStats.rightSpline.rmsError,
+
+                splineStats.leftSpline.maxError,
+
+                splineStats.rightSpline.maxError,
+
+                splineStats.sections.size(),
+
+                splineCartesian.forwardCoverage,
+
+                splineCurved.forwardCoverage,
+
+                splineStats.forwardCoverage,
+
+                splineStats.forwardCoverage -
+                    splineCurved.forwardCoverage,
+
+                splineStats.minWidth,
+
+                splineStats.maxWidth,
+
+                splineStats.tracingTimeMs,
+
+                splineStats.fittingTimeMs,
+
+                splineStats.pairingTimeMs,
+
+                splineStats.processingTimeMs,
+
+                splineStats.traces.left.stopReason,
+
+                splineStats.traces.right.stopReason,
+
+                splineStats.leftSpline.stopReason,
+
+                splineStats.rightSpline.stopReason,
+
+                splineStats.stopReason,
+
+                splineStats.valid ? 1 : 0,
+
+                lidarPerception.isSplineCorridorSelected()
+
+                    ? "SPLINE"
+
+                    : lidarPerception.isCurvedCorridorSelected()
+
+                        ? "CURVED"
+
+                        : "CARTESIAN"
+            );
+
             perceptionLastLogTime =
                 stats.timestamp;
         }
     }
     
+    bool IsRoadGeom(int geomId) const {
+
+        return geomId >= 0 &&
+            static_cast<std::size_t>(geomId) <
+                roadGeomMask.size() &&
+            roadGeomMask[geomId];
+    }
+
+    void InitializeRoadGeometries(const mjModel* model) {
+
+        roadGeomMask.assign(model->ngeom, false);
+
+        roadGeomCount = 0;
+
+        constexpr const char* roadPrefix =
+            "yas_road_collision_";
+
+        for (int id = 0; id < model->ngeom; ++id) {
+
+            const char* name =
+                mj_id2name(model, mjOBJ_GEOM, id);
+
+            if (!name) continue;
+
+            const bool isRoad =
+                std::strcmp(name, "ground") == 0 ||
+                std::strcmp(
+                    name, "temporary_road_support"
+                ) == 0 ||
+                std::strncmp(
+                    name,
+                    roadPrefix,
+                    std::strlen(roadPrefix)
+                ) == 0;
+
+            if (!isRoad) continue;
+
+            roadGeomMask[id] = true;
+
+            ++roadGeomCount;
+        }
+
+        std::printf(
+            "[F1 ROAD] Registered %d "
+            "physical road geometries\n",
+            roadGeomCount
+        );
+    }
+
     void RecordSteering100Hz(const mjModel* model, const mjData* data, const char* csvFilename) {
         if (steeringCsvFinished ||
             steerFLQposAdr < 0 || steerFRQposAdr < 0 ||
@@ -344,7 +1416,8 @@ struct F1RacingPlugin {
 
         // Do not silently write zero force if the loaded model lacks
         // the geometry we intend to monitor.
-        if (groundGeomId < 0 || frontLeftCollisionGeomId < 0 ||
+        if (roadGeomCount <= 0 ||
+            frontLeftCollisionGeomId < 0 ||
             frontRightCollisionGeomId < 0) {
             std::fprintf(stderr,
                 "[F1 STEERING CSV] Missing ground / front-wheel collision geom; "
@@ -412,16 +1485,19 @@ struct F1RacingPlugin {
         for (int contactId = 0; contactId < data->ncon; ++contactId) {
             const mjContact& contact = data->contact[contactId];
             const bool flGround =
-                (contact.geom[0] == groundGeomId &&
-                 contact.geom[1] == frontLeftCollisionGeomId) ||
-                (contact.geom[1] == groundGeomId &&
-                 contact.geom[0] == frontLeftCollisionGeomId);
+                (IsRoadGeom(contact.geom[0]) &&
+                contact.geom[1] == frontLeftCollisionGeomId)
+                ||
+                (IsRoadGeom(contact.geom[1]) &&
+                contact.geom[0] == frontLeftCollisionGeomId);
 
             const bool frGround =
-                (contact.geom[0] == groundGeomId &&
-                 contact.geom[1] == frontRightCollisionGeomId) ||
-                (contact.geom[1] == groundGeomId &&
-                 contact.geom[0] == frontRightCollisionGeomId);
+                (IsRoadGeom(contact.geom[0]) &&
+                contact.geom[1] == frontRightCollisionGeomId)
+                ||
+                (IsRoadGeom(contact.geom[1]) &&
+                contact.geom[0] == frontRightCollisionGeomId);
+
 
             if (!flGround && !frGround) continue;
 
@@ -452,8 +1528,11 @@ struct F1RacingPlugin {
 
         // cvel[0..2] contains world-oriented angular velocity.
         const mjtNum* chassisVelocity = data->cvel + 6 * chassisId;
-
-        const double groundZ = data->geom_xpos[3 * groundGeomId + 2];
+        const double groundZ =
+            (groundGeomId >= 0 &&
+            groundGeomId < model->ngeom)
+                ? data->geom_xpos[3 * groundGeomId + 2]
+        : std::numeric_limits<double>::quiet_NaN();
         const double flCenterZ = data->geom_xpos[3 * frontLeftCollisionGeomId + 2];
         const double frCenterZ = data->geom_xpos[3 * frontRightCollisionGeomId + 2];
         const double flLowestZ = EllipsoidLowestZ(model, data, frontLeftCollisionGeomId);
@@ -736,6 +1815,7 @@ struct F1RacingPlugin {
             std::isfinite(gt.steeringFR);
     }
 
+    
     void CaptureIMUWheelContacts(
         const mjModel* model,
         const mjData* data)
@@ -752,50 +1832,81 @@ struct F1RacingPlugin {
         gt.wheels = {};
         gt.contactsValid = false;
 
+        // Validate road geometry registration.
+
         if (!modelReady ||
-            groundGeomId < 0 ||
-            groundGeomId >= model->ngeom) {
+            roadGeomCount <= 0 ||
+            roadGeomMask.size() !=
+                static_cast<std::size_t>(model->ngeom)) {
+
             return;
         }
 
+        // Validate all four wheel geometries.
+
         for (int id : wheelIds) {
-            if (id < 0 || id >= model->ngeom) return;
+
+            if (id < 0 || id >= model->ngeom) {
+                return;
+            }
         }
 
-        // One pass over the solved contacts.
+        // One pass over all solved contacts.
+
         for (int i = 0; i < data->ncon; ++i) {
 
-            const mjContact& contact = data->contact[i];
+            const mjContact& contact =
+                data->contact[i];
 
             int otherGeom = -1;
 
-            if (contact.geom[0] == groundGeomId) {
+            // Support any registered physical road geom.
+
+            if (IsRoadGeom(contact.geom[0])) {
+
                 otherGeom = contact.geom[1];
-            } else if (contact.geom[1] == groundGeomId) {
+
+            } else if (IsRoadGeom(contact.geom[1])) {
+
                 otherGeom = contact.geom[0];
+
             } else {
+
                 continue;
             }
 
+            // Identify the wheel involved.
+
             for (int w = 0; w < 4; ++w) {
 
-                if (otherGeom != wheelIds[w]) continue;
+                if (otherGeom != wheelIds[w]) {
+                    continue;
+                }
 
                 auto& stats = gt.wheels[w];
 
                 ++stats.detectedContacts;
 
-                if (contact.efc_address < 0) break;
+                // Ignore contacts without an active
+                // solver constraint.
+
+                if (contact.efc_address < 0) {
+                    break;
+                }
 
                 mjtNum wrench[6] = {};
 
                 mj_contactForce(
-                    model, data, i, wrench
+                    model,
+                    data,
+                    i,
+                    wrench
                 );
 
                 if (!std::isfinite(wrench[0]) ||
                     !std::isfinite(wrench[1]) ||
                     !std::isfinite(wrench[2])) {
+
                     return;
                 }
 
@@ -804,7 +1915,10 @@ struct F1RacingPlugin {
                 stats.normalForce += wrench[0];
 
                 stats.tangentialForce +=
-                    std::hypot(wrench[1], wrench[2]);
+                    std::hypot(
+                        wrench[1],
+                        wrench[2]
+                    );
 
                 break;
             }
@@ -812,6 +1926,7 @@ struct F1RacingPlugin {
 
         gt.contactsValid = true;
     }
+
     // ==============================================
     // Initialize or reset LiDAR visualization
     // ==============================================
@@ -854,8 +1969,14 @@ struct F1RacingPlugin {
         }
     }
 
+
     void OnModelLoaded(const mjModel* model) {
+
         std::lock_guard<std::mutex> lock(controllerMutex);
+
+        // ==========================================
+        // Reset IMU state
+        // ==========================================
 
         imuStepTimestamp = -1.0;
         imuSampleInterval = 0.0;
@@ -866,45 +1987,59 @@ struct F1RacingPlugin {
         StopIMURecording();
 
         imuRecordingError = false;
-
         imuRecordingStartTime = 0.0;
 
         ResetEncoderTelemetry();
 
+        // ==========================================
+        // Initialize sensors and perception
+        // ==========================================
+
         const bool imuReady =
             sensorManager.initialize(model);
-        
+
         InitializeLiDARPerception();
 
         liveEKF.initialize(sensorManager);
 
-        // Initialize CPU-side LiDAR visualization.
-
         InitializeLiDARVisualization();
 
         std::printf(
-            "[F1 ENCODER] Initialization: %s, target_rate=%.1f Hz\n",
+            "[F1 ENCODER] Initialization: %s, "
+            "target_rate=%.1f Hz\n",
             sensorManager.wheelEncoderAvailable()
                 ? "SUCCESS" : "UNAVAILABLE",
             sensorManager.wheelEncoderFrequency()
         );
 
         std::printf(
-            "[F1 IMU] Initialization: %s, target_rate=%.1f Hz\n",
+            "[F1 IMU] Initialization: %s, "
+            "target_rate=%.1f Hz\n",
             imuReady ? "SUCCESS" : "UNAVAILABLE",
             sensorManager.imuFrequency()
         );
+
+        // ==========================================
+        // Reset vehicle and controller state
+        // ==========================================
+
         chassisId = mj_name2id(
             model, mjOBJ_BODY, "chassis"
         );
 
         modelReady = false;
+
         lastSteeringLogTime = -1.0;
         previousPostStepTime = -1.0;
+
         ResetSteeringCsv();
+
         steeringCaptureKind = -1;
+
         ResetStepCsv();
+
         startupController = nullptr;
+
         dynamicEngaged = false;
         dynamicFault = false;
         dynamicWasActive = false;
@@ -913,87 +2048,352 @@ struct F1RacingPlugin {
         controllerManager.clear();
         lapTracker.reset();
 
+        // ==========================================
+        // Reset vehicle geometry and joint IDs
+        // ==========================================
+
         chassisDofAdr = -1;
+        chassisQposAdr = -1;
+
         steeringFL = -1;
         steeringFR = -1;
+
+        motorRL = -1;
+        motorRR = -1;
+
         steerFLQposAdr = -1;
         steerFRQposAdr = -1;
+
         steerFLDofAdr = -1;
         steerFRDofAdr = -1;
-        groundGeomId = mj_name2id(model, mjOBJ_GEOM, "ground");
+
+        // ==========================================
+        // Ground geometry
+        // ==========================================
+
+        groundGeomId = mj_name2id(
+            model,
+            mjOBJ_GEOM,
+            "ground"
+        );
+
+        // Temporary Yas Marina physical support.
+        if (groundGeomId < 0) {
+
+            groundGeomId = mj_name2id(
+                model,
+                mjOBJ_GEOM,
+                "temporary_road_support"
+            );
+        }
+
+        InitializeRoadGeometries(model);
+        // ==========================================
+        // Wheel collision geometry
+        // ==========================================
+
         frontLeftCollisionGeomId =
-            mj_name2id(model, mjOBJ_GEOM, "FL_collision");
+            mj_name2id(
+                model,
+                mjOBJ_GEOM,
+                "FL_collision"
+            );
+
         frontRightCollisionGeomId =
-            mj_name2id(model, mjOBJ_GEOM, "FR_collision");
+            mj_name2id(
+                model,
+                mjOBJ_GEOM,
+                "FR_collision"
+            );
 
         rearLeftCollisionGeomId =
-            mj_name2id(model, mjOBJ_GEOM, "RL_collision");
+            mj_name2id(
+                model,
+                mjOBJ_GEOM,
+                "RL_collision"
+            );
 
         rearRightCollisionGeomId =
-            mj_name2id(model, mjOBJ_GEOM, "RR_collision");
+            mj_name2id(
+                model,
+                mjOBJ_GEOM,
+                "RR_collision"
+            );
 
-        chassisQposAdr = -1;
         imuGroundTruth = GroundTruthData{};
 
         latestIMUGroundTruth = GroundTruthData{};
 
         imuHistory.clear();
 
-        if (chassisId < 0) return;
+        // ==========================================
+        // Validate vehicle chassis
+        // ==========================================
 
-        const int jointAdr = model->body_jntadr[chassisId];
+        if (chassisId < 0) {
 
-        if (model->body_jntnum[chassisId] < 1 ||
-            model->jnt_type[jointAdr] != mjJNT_FREE) return;
+            std::printf(
+                "[F1 Racing] No F1 chassis found. "
+                "Controller disabled.\n"
+            );
 
-        chassisDofAdr = model->jnt_dofadr[jointAdr];
-        chassisQposAdr = model->jnt_qposadr[jointAdr];
+            return;
+        }
+
+        if (model->body_jntnum[chassisId] < 1) {
+
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Chassis joint unavailable.\n"
+            );
+
+            return;
+        }
+
+        const int jointAdr =
+            model->body_jntadr[chassisId];
+
+        if (model->jnt_type[jointAdr] != mjJNT_FREE) {
+
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Chassis requires a free joint.\n"
+            );
+
+            return;
+        }
+
+        chassisDofAdr =
+            model->jnt_dofadr[jointAdr];
+
+        chassisQposAdr =
+            model->jnt_qposadr[jointAdr];
+
+        // ==========================================
+        // Resolve steering actuators
+        // ==========================================
 
         steeringFL = mj_name2id(
-            model, mjOBJ_ACTUATOR, "steering_FL"
+            model,
+            mjOBJ_ACTUATOR,
+            "steering_FL"
         );
+
         steeringFR = mj_name2id(
-            model, mjOBJ_ACTUATOR, "steering_FR"
+            model,
+            mjOBJ_ACTUATOR,
+            "steering_FR"
         );
+
+        // ==========================================
+        // Resolve rear-wheel drive actuators
+        // ==========================================
 
         motorRL = mj_name2id(
-            model, mjOBJ_ACTUATOR, "rear_drive_RL"
-        );
-        motorRR = mj_name2id(
-            model, mjOBJ_ACTUATOR, "rear_drive_RR"
+            model,
+            mjOBJ_ACTUATOR,
+            "rear_drive_RL"
         );
 
-        if (steeringFL < 0 || steeringFR < 0 ||
-            motorRL < 0 || motorRR < 0) return;
+        motorRR = mj_name2id(
+            model,
+            mjOBJ_ACTUATOR,
+            "rear_drive_RR"
+        );
+
+        if (steeringFL < 0 ||
+            steeringFR < 0 ||
+            motorRL < 0 ||
+            motorRR < 0) {
+
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Required actuators unavailable.\n"
+            );
+
+            return;
+        }
+
+        // ==========================================
+        // Resolve steering joints
+        // ==========================================
 
         const int leftJointId = mj_name2id(
-            model, mjOBJ_JOINT, "steer_FL"
+            model,
+            mjOBJ_JOINT,
+            "steer_FL"
         );
+
         const int rightJointId = mj_name2id(
-            model, mjOBJ_JOINT, "steer_FR"
+            model,
+            mjOBJ_JOINT,
+            "steer_FR"
         );
 
-        if (leftJointId < 0 || rightJointId < 0) return;
+        if (leftJointId < 0 ||
+            rightJointId < 0) {
 
-        steerFLQposAdr = model->jnt_qposadr[leftJointId];
-        steerFRQposAdr = model->jnt_qposadr[rightJointId];
-        steerFLDofAdr = model->jnt_dofadr[leftJointId];
-        steerFRDofAdr = model->jnt_dofadr[rightJointId];
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Steering joints unavailable.\n"
+            );
 
+            return;
+        }
 
-        auto purePursuit = std::make_unique<PurePursuit>(
-            "tracks/custom_waypoints.csv"
+        steerFLQposAdr =
+            model->jnt_qposadr[leftJointId];
+
+        steerFRQposAdr =
+            model->jnt_qposadr[rightJointId];
+
+        steerFLDofAdr =
+            model->jnt_dofadr[leftJointId];
+
+        steerFRDofAdr =
+            model->jnt_dofadr[rightJointId];
+
+        // ==========================================
+        // Select racing circuit
+        // ==========================================
+
+        const char* trackEnvironment =
+            std::getenv("F1_TRACK");
+
+        const std::string selectedTrack =
+            (trackEnvironment &&
+            trackEnvironment[0] != '\0')
+                ? trackEnvironment
+                : "custom";
+
+        std::string waypointFile;
+        std::string mpcWaypointFile;
+
+        if (selectedTrack == "custom") {
+
+            waypointFile =
+                "tracks/custom_waypoints.csv";
+
+            mpcWaypointFile =
+                "tracks/custom_waypoints_corner_v4_candidate.csv";
+
+        } else {
+
+            const bool validTrackName =
+                selectedTrack.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    "0123456789_-"
+                ) == std::string::npos;
+
+            if (!validTrackName) {
+
+                std::fprintf(
+                    stderr,
+                    "[F1 TRACK] Invalid circuit name: %s\n",
+                    selectedTrack.c_str()
+                );
+
+                return;
+            }
+
+            const std::string trackDirectory =
+                "tracks/" + selectedTrack + "/";
+
+            waypointFile =
+                trackDirectory +
+                selectedTrack + "_mpc.csv";
+
+            mpcWaypointFile = waypointFile;
+
+            FILE* trackFile =
+                std::fopen(mpcWaypointFile.c_str(), "r");
+
+            if (!trackFile) {
+
+                std::fprintf(
+                    stderr,
+                    "[F1 TRACK] Reference file not found: %s\n",
+                    mpcWaypointFile.c_str()
+                );
+
+                return;
+            }
+
+            std::fclose(trackFile);
+        }
+
+        std::printf(
+            "\n[F1 TRACK] Selected circuit: %s\n",
+            selectedTrack.c_str()
         );
 
-        startupController = purePursuit.get();
-        controllerManager.addNamed(std::move(purePursuit));
+        std::printf(
+            "[F1 TRACK] Waypoints: %s\n",
+            waypointFile.c_str()
+        );
 
-        // Register MPC with the curvature-regularised racing line.
+        std::printf(
+            "[F1 TRACK] MPC reference: %s\n",
+            mpcWaypointFile.c_str()
+        );
+
+        // ==========================================
+        // Register Pure Pursuit controller
+        // ==========================================
+
         try {
-            controllerManager.addNamed(std::make_unique<MPCController>(
-                "tracks/custom_waypoints_corner_v4_candidate.csv"
-            ));
+
+            auto purePursuit =
+                std::make_unique<PurePursuit>(
+                    waypointFile
+                );
+
+            startupController =
+                purePursuit.get();
+
+            controllerManager.addNamed(
+                std::move(purePursuit)
+            );
+
+            std::printf(
+                "[F1 Racing] Pure Pursuit registered\n"
+            );
+
         } catch (const std::exception& error) {
+
+            startupController = nullptr;
+
+            controllerManager.clear();
+
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Pure Pursuit registration "
+                "failed: %s\n",
+                error.what()
+            );
+
+            return;
+        }
+
+        // ==========================================
+        // Register Kinematic MPC
+        // ==========================================
+
+        try {
+
+            controllerManager.addNamed(
+                std::make_unique<MPCController>(
+                    mpcWaypointFile
+                )
+            );
+
+            std::printf(
+                "[F1 Racing] Kinematic MPC registered\n"
+            );
+
+        } catch (const std::exception& error) {
+
             std::fprintf(
                 stderr,
                 "[F1 Racing] MPC registration failed: %s\n",
@@ -1001,42 +2401,84 @@ struct F1RacingPlugin {
             );
         }
 
+        // ==========================================
+        // Register Dynamic MPC
+        // ==========================================
+
         try {
+
             controllerManager.addNamed(
                 std::make_unique<DynamicMPCController>(
-                    "tracks/custom_waypoints_corner_v4_candidate.csv"
+                    mpcWaypointFile
                 )
             );
 
             std::printf(
-                "[F1 Racing] Dynamic MPC registered\\n"
+                "[F1 Racing] Dynamic MPC registered\n"
             );
 
         } catch (const std::exception& error) {
+
             std::fprintf(
                 stderr,
-                "[F1 Racing] Dynamic MPC registration failed: %s\\n",
+                "[F1 Racing] Dynamic MPC registration "
+                "failed: %s\n",
                 error.what()
             );
         }
 
-        lapTracker = std::make_unique<LapTracker>(
-            "tracks/custom_waypoints.csv"
-        );
+        // ==========================================
+        // Initialize lap tracker
+        // ==========================================
+
+        try {
+
+            lapTracker =
+                std::make_unique<LapTracker>(
+                    waypointFile
+                );
+
+            std::printf(
+                "[F1 Racing] Lap tracker initialized\n"
+            );
+
+        } catch (const std::exception& error) {
+
+            startupController = nullptr;
+
+            controllerManager.clear();
+
+            lapTracker.reset();
+
+            std::fprintf(
+                stderr,
+                "[F1 Racing] Lap tracker initialization "
+                "failed: %s\n",
+                error.what()
+            );
+
+            return;
+        }
+
+        // ==========================================
+        // Vehicle initialization complete
+        // ==========================================
 
         modelReady = true;
 
-        if (modelReady) {
-            std::printf(
-                "[F1 Racing] Vehicle detected. "
-                "Studio integration initialized.\n"
-            );
-        } else {
-            std::printf(
-                "[F1 Racing] No F1 chassis found. "
-                "Controller disabled.\n"
-            );
-        }
+        std::printf(
+            "\n"
+            "============================================\n"
+            "F1 RACING INITIALIZATION COMPLETE\n"
+            "============================================\n"
+            "Circuit: %s\n"
+            "MPC reference: %s\n"
+            "Vehicle: READY\n"
+            "Sensors: INITIALIZED\n"
+            "============================================\n\n",
+            selectedTrack.c_str(),
+            mpcWaypointFile.c_str()
+        );
     }
 
     void PreStep(const mjModel* model, mjData* data) {
@@ -1610,7 +3052,6 @@ struct F1RacingPlugin {
                     const auto& lidarData =
                         sensorManager.latestLiDAR();
                     
-                    ProcessLiDARPerception(lidarData);
 
                     // Retrieve the sensor pose captured
                     // at the time of LiDAR acquisition.
@@ -1618,11 +3059,34 @@ struct F1RacingPlugin {
                     const auto& lidarPose =
                         sensorManager.latestLiDARScanPose();
 
+                    ProcessLiDARPerception(
+                        lidarData,
+                        lidarPose
+                    );
+
                     // Transform sensor-local coordinates
                     // into world coordinates and assign colours.
 
+                    // F1_LIDAR_CLUSTER_VIEW
+                    static const bool clusterView =
+                        []() {
+                            const char* value =
+                                std::getenv(
+                                    "F1_LIDAR_CLUSTER_VIEW"
+                                );
+
+                            return value &&
+                                std::strcmp(value, "1") == 0;
+                        }();
+
                     const bool visualizationUpdated =
-                        lidarVisualizer.update(
+                        clusterView
+                        ? lidarVisualizer.updateClusters(
+                            lidarData,
+                            lidarPose,
+                            lidarPerception
+                        )
+                        : lidarVisualizer.update(
                             lidarData,
                             lidarPose
                         );

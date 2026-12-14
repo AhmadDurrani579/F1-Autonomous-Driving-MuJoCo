@@ -49,3 +49,20 @@ __pycache__/
 /diagnostics/
 /benchmarks/
 *.filtered_backup
+
+# Generated data and temporary backups
+*.backup*
+*-backup-*
+*.bak-*
+*_backup.xml
+*.orig
+backups/
+logs/
+.venv-mujoco/
+/falcon_k_pointcloud.csv
+/falcon_k_pointcloud.npy
+/steering_step_test.csv
+
+# Large source assets and experimental generated models
+/assets/worlds/monza/realistic/trees/tree_small_02_optimised/tree_small_02_lod0.blend
+/models/formula1_yas_marina_heightfield_full.xml

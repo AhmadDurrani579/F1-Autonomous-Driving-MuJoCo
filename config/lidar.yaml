@@ -9,11 +9,11 @@ lidar:
 
   scanning:
     vertical_channels: 64
-    horizontal_samples: 512
+    horizontal_samples: 256
     horizontal_fov_deg: 360.0
     vertical_min_deg: -22.5
     vertical_max_deg: 22.5
-    frequency_hz: 10.0
+    frequency_hz: 20.0
 
   range:
     min_m: 0.5
