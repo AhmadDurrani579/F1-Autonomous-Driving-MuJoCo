@@ -12,12 +12,19 @@
 #include "controllers/PurePursuit.h"
 #include "controllers/MPCController.h"
 #include "controllers/DynamicMPCController.h"
+#include "visualization/MPCPredictionBridge.h"
+#include "LivePredictiveRiskMonitor.h"
+#include "SimulationContactMonitor.h"
+#include "Phase67TestFixture.h"
 #include "sensors/SensorManager.h"
 #include "sensors/IMURecorder.h"
 #include "sensors/IMUHistoryBuffer.h"
 #include <chrono>
 #include <mutex>
 #include "models/LongitudinalControlAdapter.h"
+#include "planning/Phase68Config.h"
+#include "planning/AdaptiveCruisePolicy.h"
+#include "safety/StraightLineStopSupervisor.h"
 #include "controllers/ControllerManager.h"
 #include "telemetry/LapTracker.h"
 #include <algorithm>
@@ -73,6 +80,14 @@ struct F1RacingPlugin {
     LiDARVisualizer lidarVisualizer;
 
     LiDARPerception lidarPerception;
+
+    f1::LivePredictiveRiskMonitor predictiveRiskMonitor;
+
+    f1::StraightLineStopSupervisor straightStopSupervisor;
+
+    double straightStopLastLogTime = -1.0;
+
+    f1::SimulationContactMonitor simulationContactMonitor;
 
     double perceptionLastLogTime = -1.0;
 
@@ -219,6 +234,7 @@ struct F1RacingPlugin {
     void InitializeLiDARPerception()
     {
         lidarPerception.reset();
+        predictiveRiskMonitor.reset();
 
         perceptionLastLogTime = -1.0;
 
@@ -288,8 +304,13 @@ struct F1RacingPlugin {
         const LiDARData& lidarData,
         const LiDARScanPose& lidarPose)
     {
+        if (f1::LivePredictiveRiskMonitor::enabled()) {
+            predictiveRiskMonitor.invalidateScan();
+        }
+
         if (!sensorManager.lidarAvailable() ||
-            !lidarPerception.isInitialized()) {
+            !lidarPerception.isInitialized() ||
+            (f1::Phase68Config::enabled() && !lidarData.forwardValid)) {
 
             return;
         }
@@ -324,6 +345,56 @@ BoundaryTrackingPose trackingPose{};
 
         const auto& stats =
             lidarPerception.statistics();
+
+        if (f1::LivePredictiveRiskMonitor::enabled()) {
+
+            f1::ObstacleScanPose obstaclePose{};
+
+            obstaclePose.position = lidarPose.position;
+            obstaclePose.rotation = lidarPose.rotation;
+            obstaclePose.timestamp = lidarPose.timestamp;
+            obstaclePose.sequence = stats.sequence;
+            obstaclePose.valid = lidarPose.valid;
+
+            predictiveRiskMonitor.updateObstacles(
+                lidarPerception.getClusters(),
+                obstaclePose,
+                stats.timestamp,
+                stats.sequence,
+                stats.valid,
+                stats.clusteringValid
+            );
+
+            predictiveRiskMonitor.updateCruiseVisibility(lidarData,lidarPose,stats.sequence);
+
+            if (f1::LivePredictiveRiskMonitor::avoidanceEnabled()) {
+
+                predictiveRiskMonitor.updateCorridor(
+                    lidarPerception.getSelectedCorridorMesh(),
+                    obstaclePose,
+                    stats.timestamp,
+                    stats.sequence,
+                    stats.valid
+                );
+
+                predictiveRiskMonitor.updateCartesianCorridor(
+                    lidarPerception.getRoadCorridor().mesh,
+                    obstaclePose,
+                    stats.timestamp,
+                    stats.sequence,
+                    stats.valid
+                );
+
+                predictiveRiskMonitor.updateTrackCorridor(
+                    obstaclePose,
+                    stats.timestamp,
+                    stats.sequence
+                );
+            }
+            predictiveRiskMonitor.updateMotion(obstaclePose,
+                lidarPerception.getClusters(), lidarPerception.getNonGroundCloud());
+
+        }
 
         // F1_HYBRID_CORRIDOR_TELEMETRY
 
@@ -1933,6 +2004,8 @@ BoundaryTrackingPose trackingPose{};
 
     void InitializeLiDARVisualization()
     {
+        MPCPredictionBridge::instance().clear();
+
         // Remove snapshots from previous sessions.
 
         LiDARVisualizationBridge::instance().clear();
@@ -1971,6 +2044,8 @@ BoundaryTrackingPose trackingPose{};
 
 
     void OnModelLoaded(const mjModel* model) {
+
+        simulationContactMonitor.initialize(model);
 
         std::lock_guard<std::mutex> lock(controllerMutex);
 
@@ -2484,6 +2559,100 @@ BoundaryTrackingPose trackingPose{};
     void PreStep(const mjModel* model, mjData* data) {
         std::lock_guard<std::mutex> lock(controllerMutex);
 
+        f1::updatePhase67TestFixture(model, data);
+
+        auto assessPredictiveRisk =
+            [this, data](F1RacingPlugin*) noexcept {
+
+                if (data &&
+                    f1::LivePredictiveRiskMonitor::enabled()) {
+
+                    predictiveRiskMonitor.evaluate(
+                        MPCPredictionBridge::instance().latest(),
+                        data->time
+                    );
+                }
+            };
+
+        std::unique_ptr<
+            F1RacingPlugin,
+            decltype(assessPredictiveRisk)
+        > predictiveRiskGuard(
+            this,
+            assessPredictiveRisk
+        );
+
+        // F1_MPC_PREDICTION_BRIDGE
+        //
+        // Publish after the controller update,
+        // including branches with early returns.
+        //
+        // The existing controller lock remains
+        // active until this scope has finished.
+
+        auto publishPrediction =
+            [this, data](F1RacingPlugin*) noexcept {
+
+                auto& bridge =
+                    MPCPredictionBridge::instance();
+
+                static const bool enabled =
+                    []() {
+                        const char* value =
+                            std::getenv(
+                                "F1_MPC_PREDICTION_VIEW"
+                            );
+
+                        return value &&
+                            std::strcmp(value, "1") == 0;
+                    }();
+
+                if ((!enabled &&
+                     !f1::LivePredictiveRiskMonitor::enabled()) ||
+                    !data ||
+                    !modelReady ||
+                    !autonomousMode.load() ||
+                    !dynamicEngaged ||
+                    dynamicFault) {
+
+                    bridge.clear();
+                    return;
+                }
+
+                const auto* dynamic =
+                    dynamic_cast<
+                        const DynamicMPCController*
+                    >(controllerManager.active());
+
+                if (!dynamic ||
+                    !dynamic->hasValidControl()) {
+
+                    bridge.clear();
+                    return;
+                }
+
+                const auto& prediction =
+                    dynamic->latestPrediction();
+
+                if (!prediction.isFresh(data->time)) {
+
+                    bridge.clear();
+                    return;
+                }
+
+                bridge.publish(prediction);
+            };
+
+        // Non-owning scope guard. Its custom deleter
+        // publishes the prediction; it does not
+        // delete the plugin or allocate memory.
+
+        std::unique_ptr<
+            F1RacingPlugin,
+            decltype(publishPrediction)
+        > predictionGuard(this, publishPrediction);
+
+
         // Sensors are computed before state integration.
         imuStepTimestamp = data->time;
         imuStepPending = true;
@@ -2575,6 +2744,12 @@ BoundaryTrackingPose trackingPose{};
                 dynamic->reset();
                 dynamicEngaged = false;
                 dynamicFault = false;
+
+                straightStopSupervisor.reset();
+
+                predictiveRiskMonitor.avoidanceSession().reset();
+
+                straightStopLastLogTime = -1.0;
             }
 
             dynamicWasActive = true;
@@ -2645,6 +2820,78 @@ BoundaryTrackingPose trackingPose{};
                 );
             }
 
+            const bool avoidanceEnabled =
+                f1::LivePredictiveRiskMonitor::avoidanceEnabled();
+
+            auto& localAvoidance =
+                predictiveRiskMonitor.avoidanceSession();
+            const bool adaptiveCruise=avoidanceEnabled && f1::AdaptiveCruisePolicy::enabled();
+            double cruiseLimit=adaptiveCruise
+                ? std::min(dynamic->targetSpeed(),f1::Phase67Config::speedLimit())
+                : std::numeric_limits<double>::infinity();
+
+            if (avoidanceEnabled) {
+
+                f1::ForwardHazardQuery avoidanceQuery{};
+
+                avoidanceQuery.x = dynamicState.x;
+                avoidanceQuery.y = dynamicState.y;
+                avoidanceQuery.heading = dynamicState.heading;
+
+                avoidanceQuery.front = 2.85;
+                avoidanceQuery.rear = 2.85;
+                avoidanceQuery.left = 1.20;
+                avoidanceQuery.right = 1.20;
+                avoidanceQuery.lookaheadDistance = f1::Phase67Config::enabled() ? 100.0 : 50.0;
+
+                const auto forward =
+                    predictiveRiskMonitor.evaluateForwardHazard(
+                        avoidanceQuery, data->time
+                    );
+
+                localAvoidance.prepare(
+                    dynamicState.x,
+                    dynamicState.y,
+                    dynamicState.heading,
+                    dynamicState.vx,
+                    forward,
+                    predictiveRiskMonitor.obstacles(),
+                    predictiveRiskMonitor.corridor(),
+                    dynamicEngaged && !dynamicFault,
+                    straightStopSupervisor.latched(),
+                    predictiveRiskMonitor.collisionLatched(),
+                    data->time,
+                    predictiveRiskMonitor.alternateCorridor(),
+                    &predictiveRiskMonitor.motionTracker(),
+                    predictiveRiskMonitor.roadAlignment(dynamicState.x,dynamicState.y),
+                    dynamicState.yawRate
+                );
+
+                if(adaptiveCruise){
+                    cruiseLimit=predictiveRiskMonitor.adaptiveCruiseLimit(
+                        avoidanceQuery,forward,dynamicState.vx,dynamic->targetSpeed(),data->time,
+                        localAvoidance.executing()||localAvoidance.recovering()||localAvoidance.aborted()||
+                        straightStopSupervisor.latched()||predictiveRiskMonitor.collisionLatched());
+                }
+
+                predictiveRiskMonitor.assessPhase69Shadow(
+                    dynamicState.x,dynamicState.y,dynamicState.vx,data->time);
+
+                if (localAvoidance.readyForHandover()) {
+
+                    localAvoidance.beginHandover(
+                        data->time,
+                        dynamic->crossTrackError(state),
+                        predictiveRiskMonitor.roadAlignment(dynamicState.x,dynamicState.y),
+                        dynamicState.heading
+                    );
+                }
+                // Rejoin with a freshly solved nominal MPC prediction at
+                // passing speed, not the global cruise ceiling.
+                if (localAvoidance.joiningRacingLine())
+                    cruiseLimit = std::min(cruiseLimit, localAvoidance.targetSpeed());
+            }
+
             if (dynamicFault) {
 
                 // Latched failure: request deceleration.
@@ -2681,11 +2928,27 @@ BoundaryTrackingPose trackingPose{};
                     data->time,
                     previousSteering,
                     actualSteering,
-                    actualSteeringRate
+                    actualSteeringRate,
+
+                    avoidanceEnabled && localAvoidance.tracking()
+                        ? &localAvoidance.trajectory()
+                        : nullptr,
+                    cruiseLimit
                 );
 
-                if (dynamic->hasValidControl() &&
-                    dynamic->lastSolveMs() <= 100.0) {
+                // F1_MPC_DEADLINE_TOLERANCE
+                //
+                // Accept valid MPC solutions even when
+                // wall-clock optimisation exceeds 100 ms.
+                //
+                // MuJoCo simulation is synchronous here:
+                // physics does not advance while the
+                // optimizer is executing.
+                //
+                // Deadline misses remain recorded by
+                // DynamicMPCController telemetry.
+
+                if (dynamic->hasValidControl()) {
 
                     const auto command =
                         dynamic->latestControl();
@@ -2702,7 +2965,7 @@ BoundaryTrackingPose trackingPose{};
 
                     std::fprintf(
                         stderr,
-                        "[DYNAMIC MPC] FAULT: invalid or late control\n"
+                        "[DYNAMIC MPC] FAULT: invalid MPC control\n"
                     );
                 }
             }
@@ -2711,8 +2974,223 @@ BoundaryTrackingPose trackingPose{};
                 steering, -0.4, 0.4
             );
 
-            const double rearTorque =
+            double rearTorque =
                 torqueAdapter.toTorque(acceleration);
+
+            // Motion estimates use real MPC prediction times, not synthetic
+            // sample times from the geometric candidate validator.
+            const bool phase67 = avoidanceEnabled && f1::Phase67Config::enabled();
+            // Keep the reduced passing speed while nominal steering settles
+            // between manoeuvres. Braking supervisor still has final authority.
+            if(phase67 && localAvoidance.recovering() &&
+               dynamicState.vx>=localAvoidance.targetSpeed())
+                rearTorque=std::min(rearTorque,0.0);
+            bool motionHazard = false;
+            if (phase67 && dynamicEngaged && !dynamicFault) {
+                f1::MotionCollisionWitness witness{};
+                const auto motion = predictiveRiskMonitor.motionAssessment(
+                    dynamic->latestPrediction(), data->time, &witness);
+                motionHazard = motion != f1::MotionAssessment::NoPredictedOverlap;
+                if (localAvoidance.executing() &&
+                    motion != f1::MotionAssessment::NoPredictedOverlap) {
+                    if(witness.trackId) {
+                        std::printf("[F1 MOTION COLLISION WITNESS] t=%.3f id=%llu x=%.3f y=%.3f vx=%.3f vy=%.3f interval=%.3f:%.3f stationary_error=%.3f translated_error=%.3f\n",
+                            data->time,static_cast<unsigned long long>(witness.trackId),
+                            witness.x,witness.y,witness.vx,witness.vy,witness.begin,witness.end,
+                            witness.stationaryError,witness.translatedError);
+                    }
+                    localAvoidance.abort(data->time,
+                        motion == f1::MotionAssessment::PredictedOverlap
+                            ? "MOTION_PREDICTED_OVERLAP" : "MOTION_FORECAST_UNKNOWN");
+                }
+                if (motionHazard) rearTorque = std::min(rearTorque, 0.0);
+            }
+            const bool scanUnavailable = phase67 &&
+                !predictiveRiskMonitor.obstacles().isCompleteAndFresh(data->time);
+            if (scanUnavailable) rearTorque = std::min(rearTorque, 0.0);
+
+            if (phase67 && dynamicState.vx >= (adaptiveCruise?cruiseLimit:f1::Phase67Config::speedLimit()))
+                rearTorque = std::min(rearTorque, 0.0);
+            // Managed deceleration has no authority to clear a safety latch.
+            // At high speed, use the measured -500Nm capability to return to
+            // the validated approach envelope; braking supervisor runs below.
+            if(adaptiveCruise && dynamicState.vx>f1::Phase67Config::speedLimit()+.05 &&
+                dynamicState.vx>cruiseLimit+.20)
+                rearTorque=std::min(rearTorque,-500.0);
+
+            if (avoidanceEnabled && localAvoidance.executing()) {
+
+                localAvoidance.validateControl(
+                    dynamic->latestPrediction(),
+                    predictiveRiskMonitor.obstacles(),
+                    predictiveRiskMonitor.corridor(),
+                    dynamicEngaged &&
+                        !dynamicFault &&
+                        dynamic->hasValidControl(),
+                    data->time,
+                    predictiveRiskMonitor.alternateCorridor()
+                );
+
+                if (localAvoidance.executing() &&
+                    dynamicState.vx >=
+                        localAvoidance.targetSpeed()) {
+
+                    rearTorque = std::min(rearTorque, 0.0);
+                }
+            }
+
+            // F1_STRAIGHT_STOP_SUPERVISOR
+
+            const char* stopMode =
+                std::getenv("F1_STATIC_STOP_MODE");
+
+            const bool stopShadow =
+
+                stopMode &&
+
+                std::strcmp(stopMode, "shadow") == 0;
+
+            const bool stopActive =
+
+                stopMode &&
+
+                std::strcmp(stopMode, "active") == 0;
+
+            if ((stopShadow || stopActive || avoidanceEnabled) &&
+                !localAvoidance.executing()) {
+
+                f1::ForwardHazardQuery query{};
+
+                query.x = dynamicState.x;
+
+                query.y = dynamicState.y;
+
+                query.heading = dynamicState.heading;
+
+                // Phase 63.1 validated footprint
+                // for this Monza test configuration.
+
+                query.front = 2.85;
+
+                query.rear = 2.85;
+
+                query.left = 1.20;
+
+                query.right = 1.20;
+
+                query.lookaheadDistance = phase67 ? 100.0 : 50.0;
+
+                const auto forward =
+
+                    predictiveRiskMonitor.evaluateForwardHazard(
+
+                        query,
+
+                        data->time
+                    );
+
+                const auto stop =
+
+                    straightStopSupervisor.update(
+
+                        dynamicState.vx,
+
+                        rearTorque,
+
+                        forward,
+
+                        predictiveRiskMonitor.collisionLatched() || motionHazard ||
+                            (scanUnavailable && dynamicEngaged) ||
+                            (avoidanceEnabled && localAvoidance.aborted()),
+
+                        data->time
+                    );
+
+                if ((stopActive || avoidanceEnabled) && stop.latched) {
+
+                    rearTorque = stop.requestedTorque;
+                    if (phase67 && localAvoidance.aborted()) {
+                        // Avoid an abrupt nominal-line steering jump during
+                        // an abort. Gradually unwind while braking.
+                        const double delta = 0.25 * model->opt.timestep;
+                        steering = std::clamp(0.0, previousSteering - delta,
+                                                   previousSteering + delta);
+                    }
+                }
+
+                if (
+
+                    stop.transitioned ||
+
+                    straightStopLastLogTime < 0.0 ||
+
+                    data->time - straightStopLastLogTime >= 0.1
+
+                ) {
+
+                    std::printf(
+
+                        "[F1 STRAIGHT STOP] "
+                        "t=%.6f mode=%s "
+                        "x=%.6f y=%.6f heading=%.6f "
+                        "vx=%.6f vy=%.6f "
+                        "status=%s "
+                        "obstacle=%d "
+                        "distance=%.6f "
+                        "normal_distance=%.6f "
+                        "emergency_distance=%.6f "
+                        "nominal_torque=%.6f "
+                        "requested_torque=%.6f "
+                        "applied_torque=%.6f "
+                        "latched=%d emergency=%d stopped=%d "
+                        "complete=%d\n",
+
+                        data->time,
+
+                        (stopActive || avoidanceEnabled) ? "ACTIVE" : "SHADOW",
+
+                        dynamicState.x,
+
+                        dynamicState.y,
+
+                        dynamicState.heading,
+
+                        dynamicState.vx,
+
+                        dynamicState.vy,
+
+                        f1::PredictiveBrakingPolicy::statusName(
+                            stop.policy.status
+                        ),
+
+                        static_cast<int>(
+                            forward.hasObstacle()
+                        ),
+
+                        forward.obstacleDistance,
+
+                        stop.policy.normal.requiredDistance,
+
+                        stop.policy.emergency.requiredDistance,
+
+                        stop.nominalTorque,
+
+                        stop.requestedTorque,
+
+                        rearTorque,
+
+                        static_cast<int>(stop.latched),
+
+                        static_cast<int>(stop.emergency),
+
+                        static_cast<int>(stop.stopped),
+
+                        static_cast<int>(forward.complete)
+                    );
+
+                    straightStopLastLogTime = data->time;
+                }
+            }
 
             data->ctrl[steeringFL] = steering;
             data->ctrl[steeringFR] = steering;
@@ -3009,6 +3487,12 @@ BoundaryTrackingPose trackingPose{};
 
             // Reject a discontinuous or automatically reset step.
             if (std::abs(data->time - expectedTime) < 1e-8) {
+
+                simulationContactMonitor.observe(
+                    model,
+                    data,
+                    imuStepTimestamp
+                );
 
                 const bool imuUpdated =
                     sensorManager.update(

@@ -44,15 +44,23 @@ bool PointCloudConverter::convert(
     // Reserve memory for valid points
     // ==========================================
 
+    if ((!measurement.forwardValid && (!measurement.forwardPoints.empty() ||
+                                      measurement.forwardRayCount != 0)) ||
+        (measurement.forwardValid &&
+         (measurement.forwardRayCount != 512u * 32u ||
+          measurement.forwardPoints.size() > measurement.forwardRayCount))) {
+        return false;
+    }
     output.points.reserve(
-        measurement.points.size()
+        measurement.points.size() + measurement.forwardPoints.size()
     );
 
     // ==========================================
     // Convert custom LiDAR points into PCL
     // ==========================================
 
-    for (const auto& point : measurement.points) {
+    auto append = [&](const auto& points) {
+      for (const auto& point : points) {
 
         // Reject invalid coordinates and ranges.
 
@@ -73,6 +81,10 @@ bool PointCloudConverter::convert(
             point.z
         );
     }
+
+    };
+    append(measurement.points);
+    if (measurement.forwardValid) append(measurement.forwardPoints);
 
     // ==========================================
     // Configure PCL metadata

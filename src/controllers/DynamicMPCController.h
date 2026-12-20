@@ -3,6 +3,8 @@
 #include "DrivingController.h"
 #include "DynamicMPCOptimizer.h"
 #include "MPCTrackReference.h"
+#include "MPCPredictionSnapshot.h"
+#include "../planning/LocalAvoidanceTrajectory.h"
 
 #include <cstddef>
 #include <limits>
@@ -19,10 +21,19 @@ public:
         double simulationTime,
         double previousSteering,
         double measuredSteering,
-        double measuredSteeringRate
+        double measuredSteeringRate,
+        const f1::LocalAvoidanceTrajectory* avoidance = nullptr,
+        double cruiseSpeedLimit = std::numeric_limits<double>::infinity()
     );
 
     void reset();
+
+    const MPCPredictionSnapshot&
+    latestPrediction() const noexcept
+    {
+        return prediction_;
+    }
+
 
     void setTargetSpeed(double speed);
 
@@ -82,11 +93,35 @@ public:
     }
 
 private:
+    bool previousAvoidanceMode_ = false;
+
     MPCConfig config_;
     DynamicBicycleParameters parameters_;
 
     MPCTrackReference trackReference_;
     DynamicMPCOptimizer optimizer_;
+
+    MPCPredictionSnapshot prediction_{};
+
+    std::uint64_t predictionSequence_ = 0;
+
+    void capturePrediction(
+
+        const DynamicBicycleState& state,
+
+        const DynamicMPCResult& result,
+
+        const std::vector<MPCReference>& references,
+
+        double simulationTime
+
+    ) noexcept;
+
+    void invalidatePrediction() noexcept
+    {
+        prediction_.valid = false;
+    }
+
 
     DynamicBicycleControl latestControl_{0.0, 0.0};
 

@@ -40,6 +40,7 @@ struct ObstacleCluster
 
     // Horizontal distance from sensor origin.
     float distance = 0.0f;
+    bool extendedFragment = false;
 };
 
 struct ClusterStatistics

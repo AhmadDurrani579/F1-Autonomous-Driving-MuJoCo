@@ -1,4 +1,5 @@
 #include "DynamicMPCController.h"
+#include "../planning/LocalAvoidancePathUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -68,6 +69,13 @@ DynamicMPCController::DynamicMPCController(
 }
 
 void DynamicMPCController::reset() {
+
+    previousAvoidanceMode_ = false;
+
+    prediction_ = MPCPredictionSnapshot{};
+
+    predictionSequence_ = 0;
+
     optimizer_.resetWarmStart();
     latestControl_ = {0.0, 0.0};
     hasValidControl_ = false;
@@ -95,6 +103,9 @@ void DynamicMPCController::setTargetSpeed(double speed) {
         config_.maxSpeed
     );
 
+    invalidatePrediction();
+
+
     hasValidControl_ = false;
 
     lastSolveTime_ =
@@ -106,7 +117,9 @@ void DynamicMPCController::update(
     double simulationTime,
     double previousSteering,
     double measuredSteering,
-    double measuredSteeringRate
+    double measuredSteeringRate,
+    const f1::LocalAvoidanceTrajectory* avoidance,
+    double cruiseSpeedLimit
 ) {
     if (!std::isfinite(simulationTime) ||
         !std::isfinite(state.x) ||
@@ -118,6 +131,8 @@ void DynamicMPCController::update(
         !std::isfinite(previousSteering) ||
         !std::isfinite(measuredSteering) ||
         !std::isfinite(measuredSteeringRate)) {
+
+        invalidatePrediction();
 
         hasValidControl_ = false;
         latestControl_ = {0.0, 0.0};
@@ -134,6 +149,8 @@ void DynamicMPCController::update(
         state.vx > config_.maxSpeed ||
         targetSpeed_ < 0.5) {
 
+        invalidatePrediction();
+
         hasValidControl_ = false;
         latestControl_ = {0.0, 0.0};
 
@@ -143,6 +160,26 @@ void DynamicMPCController::update(
         return;
     }
 
+    const double effectiveTarget=std::min(targetSpeed_,cruiseSpeedLimit);
+    if(!std::isfinite(effectiveTarget)||effectiveTarget<0.5){
+        invalidatePrediction();hasValidControl_=false;latestControl_={0,0};return;
+    }
+    const bool avoidanceMode = avoidance != nullptr;
+
+    if (avoidanceMode != previousAvoidanceMode_) {
+
+        optimizer_.resetWarmStart();
+
+        lastSolveTime_ =
+            -std::numeric_limits<double>::infinity();
+
+        invalidatePrediction();
+
+        hasValidControl_ = false;
+
+        previousAvoidanceMode_ = avoidanceMode;
+    }
+
     // Run the optimizer at 10 Hz.
     if (simulationTime - lastSolveTime_
         < config_.dt - 1e-9) {
@@ -150,6 +187,9 @@ void DynamicMPCController::update(
     }
 
     lastSolveTime_ = simulationTime;
+
+    invalidatePrediction();
+
 
     const auto start =
         std::chrono::steady_clock::now();
@@ -166,12 +206,71 @@ void DynamicMPCController::update(
         referenceState.heading = state.heading;
         referenceState.speed = state.vx;
 
-        const auto references =
-            trackReference_.generate(
-                referenceState,
-                config_,
-                targetSpeed_
-            );
+        std::vector<MPCReference> references;
+
+        if (avoidance) {
+
+            const auto projection =
+                f1::projectAvoidancePath(
+                    *avoidance, state.x, state.y
+                );
+
+            if (!projection.valid) {
+                hasValidControl_ = false;
+                return;
+            }
+
+            double progress = projection.progress;
+
+            const double speedLimit =
+                std::min(effectiveTarget, avoidance->targetSpeed);
+
+            double speed = std::max(0.0, state.vx);
+
+            references.reserve(config_.horizon);
+
+            for (int k = 0; k < config_.horizon; ++k) {
+
+                const double nextSpeed = std::clamp(
+                    speedLimit,
+
+                    std::max(
+                        0.0,
+                        speed -
+                        config_.maxPlannedDeceleration * config_.dt
+                    ),
+
+                    speed +
+                    config_.maxPlannedAcceleration * config_.dt
+                );
+
+                progress +=
+                    0.5 * (speed + nextSpeed) * config_.dt;
+
+                speed = nextSpeed;
+
+                const auto point =
+                    f1::sampleAvoidancePath(
+                        *avoidance, progress
+                    );
+
+                references.push_back({
+                    point.x,
+                    point.y,
+                    point.heading,
+                    speed
+                });
+            }
+
+        } else {
+
+            references =
+                trackReference_.generate(
+                    referenceState,
+                    config_,
+                    effectiveTarget
+                );
+        }
 
         const auto result = optimizer_.solve(
             state,
@@ -187,7 +286,21 @@ void DynamicMPCController::update(
             std::isfinite(result.control.acceleration);
 
         if (success) {
+
             latestControl_ = result.control;
+
+            // F1_MPC_PREDICTION_CAPTURE
+
+            capturePrediction(
+
+                state,
+
+                result,
+
+                references,
+
+                simulationTime
+            );
         }
 
     } catch (const std::exception& error) {
@@ -220,6 +333,73 @@ void DynamicMPCController::update(
     }
 
     hasValidControl_ = success;
+
+    if (prediction_.valid) {
+
+        const auto& first =
+            prediction_.states[0];
+
+        const auto& last =
+            prediction_.states[
+                prediction_.stateCount - 1
+            ];
+
+        std::printf(
+
+            "[F1 MPC PREDICTION] "
+
+            "t=%.3f seq=%llu "
+
+            "states=%zu references=%zu controls=%zu "
+
+            "dt=%.3f horizon=%.3fs "
+
+            "distance=%.3fm "
+
+            "start=(%.3f,%.3f) "
+
+            "end=(%.3f,%.3f) "
+
+            "start_heading=%.5f "
+
+            "end_heading=%.5f "
+
+            "start_vx=%.3f end_vx=%.3f "
+
+            "valid=1\n",
+
+            prediction_.timestamp,
+
+            static_cast<unsigned long long>(
+                prediction_.sequence
+            ),
+
+            prediction_.stateCount,
+
+            prediction_.referenceCount,
+
+            prediction_.controlCount,
+
+            prediction_.dt,
+
+            prediction_.duration(),
+
+            prediction_.pathLength(),
+
+            first.x,
+            first.y,
+
+            last.x,
+            last.y,
+
+            first.heading,
+            last.heading,
+
+            first.vx,
+            last.vx
+        );
+    }
+
 
     if (!success) {
         ++failureCount_;
@@ -305,4 +485,187 @@ double DynamicMPCController::crossTrackError(
     } catch (const std::exception&) {
         return std::numeric_limits<double>::quiet_NaN();
     }
+}
+
+
+void DynamicMPCController::capturePrediction(
+
+    const DynamicBicycleState& state,
+
+    const DynamicMPCResult& result,
+
+    const std::vector<MPCReference>& references,
+
+    double simulationTime
+
+) noexcept
+{
+    prediction_.valid = false;
+
+    const std::size_t horizon =
+        result.predictedStates.size();
+
+    if (!result.success ||
+
+        !std::isfinite(simulationTime) ||
+
+        !std::isfinite(config_.dt) ||
+
+        config_.dt <= 0.0 ||
+
+        horizon == 0 ||
+
+        horizon != static_cast<std::size_t>(
+            config_.horizon
+        ) ||
+
+        horizon >
+            MPCPredictionSnapshot::kMaxHorizon ||
+
+        result.predictedControls.size() != horizon ||
+
+        references.empty() ||
+
+        references.size() >
+            MPCPredictionSnapshot::kMaxHorizon + 1) {
+
+        return;
+    }
+
+    MPCPredictionSnapshot snapshot;
+
+    snapshot.timestamp =
+        simulationTime;
+
+    snapshot.dt =
+        config_.dt;
+
+    auto copyState = [](
+
+        const DynamicBicycleState& input,
+
+        double time,
+
+        MPCPredictionPoint& output
+
+    ) noexcept -> bool {
+
+        if (!std::isfinite(input.x) ||
+
+            !std::isfinite(input.y) ||
+
+            !std::isfinite(input.heading) ||
+
+            !std::isfinite(input.vx) ||
+
+            !std::isfinite(input.vy) ||
+
+            !std::isfinite(input.yawRate)) {
+
+            return false;
+        }
+
+        output.time = time;
+
+        output.x = input.x;
+
+        output.y = input.y;
+
+        output.heading = input.heading;
+
+        output.vx = input.vx;
+
+        output.vy = input.vy;
+
+        output.yawRate = input.yawRate;
+
+        return true;
+    };
+
+    // State zero is the measured chassis state.
+
+    if (!copyState(
+
+            state,
+
+            0.0,
+
+            snapshot.states[0])) {
+
+        return;
+    }
+
+    // Actual optimized shooting nodes.
+
+    for (std::size_t i = 0;
+         i < horizon;
+         ++i) {
+
+        const double time =
+
+            static_cast<double>(i + 1) *
+
+            config_.dt;
+
+        if (!copyState(
+
+                result.predictedStates[i],
+
+                time,
+
+                snapshot.states[i + 1])) {
+
+            return;
+        }
+
+        const auto& control =
+            result.predictedControls[i];
+
+        if (!std::isfinite(control.steering) ||
+
+            !std::isfinite(control.acceleration)) {
+
+            return;
+        }
+
+        snapshot.controls[i] =
+            control;
+    }
+
+    // Exact reference positions supplied to
+    // the optimizer. No synthetic points.
+
+    for (std::size_t i = 0;
+         i < references.size();
+         ++i) {
+
+        if (!std::isfinite(references[i].x) ||
+
+            !std::isfinite(references[i].y)) {
+
+            return;
+        }
+
+        snapshot.references[i].x =
+            references[i].x;
+
+        snapshot.references[i].y =
+            references[i].y;
+    }
+
+    snapshot.stateCount =
+        horizon + 1;
+
+    snapshot.controlCount =
+        horizon;
+
+    snapshot.referenceCount =
+        references.size();
+
+    snapshot.sequence =
+        ++predictionSequence_;
+
+    snapshot.valid = true;
+
+    prediction_ = snapshot;
 }

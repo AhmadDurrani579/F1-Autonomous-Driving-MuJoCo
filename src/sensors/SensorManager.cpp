@@ -1,4 +1,7 @@
 #include "SensorManager.h"
+#include "../planning/Phase67Config.h"
+#include "../planning/Phase68Config.h"
+#include "LiDARAsyncTiming.h"
 
 #include <cmath>
 #include <cstdio>
@@ -77,7 +80,7 @@ bool SensorManager::initialize(const mjModel* model)
                 lidarWorker_.start(
                     model,
                     lidarConfig,
-                    lidarError
+                    lidarError, f1::Phase68Config::enabled()
                 );
 
             if (!lidarAsyncEnabled_) {
@@ -95,6 +98,11 @@ bool SensorManager::initialize(const mjModel* model)
                     "[F1 LIDAR ASYNC] Worker started\\n"
                 );
             }
+        } else if (f1::Phase68Config::enabled()) {
+            // Do not silently run high-speed mode with the sparse profile.
+            lidar_.reset();
+            lidarPeriod_ = 0.0;
+            std::fprintf(stderr, "[F1 FORWARD SCAN] async acquisition required\n");
         } else {
             std::printf(
                 "[F1 LIDAR] Synchronous mode\\n"
@@ -340,6 +348,7 @@ void SensorManager::reset()
     lidarAsyncEnabled_ = false;
     lidarSubmitted_ = 0;
     lidarSkipped_ = 0;
+    lidarWaitedSequence_ = 0;
 
     latestLiDARPose_ = LiDARScanPose{};
     lidarLastError_.clear();
@@ -463,10 +472,21 @@ bool SensorManager::updateLiDAR(
         nextLiDARTime_ = sensorTimestamp;
 
         lidarSampleCount_ = 0;
+        lidarWaitedSequence_ = 0;
 
         latestLiDAR_.valid = false;
         latestLiDAR_.points.clear();
+        latestLiDAR_.forwardPoints.clear();
+        latestLiDAR_.forwardRanges.clear();
+        latestLiDAR_.forwardRayStatuses.clear();
+        latestLiDAR_.forwardMaxRange=0;
+        latestLiDAR_.corridorProbe={};
+        latestLiDAR_.forwardValid = false;
+        latestLiDAR_.forwardRayCount = 0;
         latestLiDAR_.ranges.clear();
+        latestLiDAR_.rayStatuses.clear();
+        latestLiDAR_.rayMinimumRangeM = 0.0;
+        latestLiDAR_.rayMaximumRangeM = 0.0;
 
         latestLiDAR_.sequence = 0;
         latestLiDAR_.totalRays = 0;
@@ -485,10 +505,24 @@ bool SensorManager::updateLiDAR(
 
         LiDARWorker::Result completed;
 
-        if (lidarWorker_.tryTake(completed)) {
+        const bool bounded = f1::Phase67Config::enabled();
+        bool received = lidarWorker_.tryTake(completed);
+        if (bounded && !received && lidarWorker_.hasOutstanding() &&
+            f1::LiDARAsyncTiming::shouldWait(
+                sensorTimestamp, latestLiDAR_.timestamp, latestLiDAR_.valid,
+                latestLiDAR_.sequence, lidarWaitedSequence_)) {
+            lidarWaitedSequence_ = latestLiDAR_.sequence;
+            received = lidarWorker_.waitTake(completed,
+                std::chrono::milliseconds(f1::LiDARAsyncTiming::waitMilliseconds));
+            std::printf("[F1 LIDAR BACKPRESSURE] t=%.3f received=%d\n",
+                        sensorTimestamp, static_cast<int>(received));
+        }
+        if (received) {
 
-            if (completed.valid &&
-                completed.pose.valid) {
+            if (completed.valid && completed.pose.valid &&
+                (!bounded || f1::LiDARAsyncTiming::accept(sensorTimestamp,
+                    completed.measurement.timestamp, completed.pose.timestamp,
+                    latestLiDAR_.valid, latestLiDAR_.timestamp))) {
 
                 latestLiDAR_ =
                     std::move(completed.measurement);
@@ -502,6 +536,14 @@ bool SensorManager::updateLiDAR(
                 lidarUpdated_ = true;
 
                 if (lidarSampleCount_ % 10 == 1) {
+                    if (latestLiDAR_.forwardValid) {
+                        std::printf("[F1 FORWARD SCAN] t=%.6f seq=%llu rays=%zu points=%zu pair_ms=%.3f age_ms=%.3f valid=1\n",
+                            latestLiDAR_.timestamp,
+                            static_cast<unsigned long long>(latestLiDAR_.sequence),
+                            latestLiDAR_.forwardRayCount, latestLiDAR_.forwardPoints.size(),
+                            latestLiDAR_.acquisitionTimeMs,
+                            1000.0*(sensorTimestamp-latestLiDAR_.timestamp));
+                    }
 
                     const double ageMs =
                         1000.0 * (
@@ -551,20 +593,15 @@ bool SensorManager::updateLiDAR(
 
         if (sensorTimestamp + epsilon >= nextLiDARTime_) {
 
-            do {
-                nextLiDARTime_ += lidarPeriod_;
-            } while (
-                nextLiDARTime_ <= sensorTimestamp + epsilon
-            );
-
-            if (lidarWorker_.submit(
-                    data, sensorTimestamp)) {
-
-                ++lidarSubmitted_;
-
-            } else {
-
-                ++lidarSkipped_;
+            const bool submitted = lidarWorker_.submit(data, sensorTimestamp);
+            if (submitted) ++lidarSubmitted_;
+            else ++lidarSkipped_;
+            // In Phase 67 retry the current acquisition slot as soon as
+            // the worker frees up, instead of losing a full extra period.
+            if (f1::LiDARAsyncTiming::advanceSlot(submitted, bounded)) {
+                do {
+                    nextLiDARTime_ += lidarPeriod_;
+                } while (nextLiDARTime_ <= sensorTimestamp + epsilon);
             }
         }
 

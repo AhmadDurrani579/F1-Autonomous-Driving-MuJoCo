@@ -2,6 +2,7 @@
 #pragma once
 
 #include "LiDARVisualizer.h"
+#include "MPCPredictionGeometry.h"
 
 #include <mujoco/mjrender.h>
 #include <mujoco/mjrfilament.h>
@@ -72,6 +73,17 @@ public:
     );
 
     void hideLiveEgo();
+
+    // F1_MPC_PREDICTION_GPU
+
+    bool updateMPCPrediction(
+        const MPCPredictionSnapshot& snapshot,
+        double simulationTime,
+        double groundZ = 0.0
+    );
+
+    void hideMPCPrediction();
+
 
 private:
 
@@ -158,6 +170,32 @@ private:
     bool uploadLiveEgoGeometry();
 
     void destroyLiveEgoResources();
+
+    // Persistent MPC prediction GPU resources.
+
+    mjrfMesh* mpcPredictionMesh_ = nullptr;
+
+    mjrfRenderable*
+        mpcPredictionRenderable_ = nullptr;
+
+    bool mpcPredictionAttached_ = false;
+
+    bool mpcPredictionUploaded_ = false;
+
+    std::uint64_t
+        mpcPredictionSequence_ = 0;
+
+    double mpcPredictionTimestamp_ = -1.0;
+
+    double mpcPredictionGroundZ_ = 0.0;
+
+    MPCPredictionGeometry
+        mpcPredictionGeometry_;
+
+    bool createMPCPredictionResources();
+
+    void destroyMPCPredictionResources();
+
 
     // F1_SOLID_GROUND_GPU
 

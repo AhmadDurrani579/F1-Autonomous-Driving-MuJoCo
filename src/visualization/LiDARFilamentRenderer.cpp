@@ -346,6 +346,8 @@ void LiDARFilamentRenderer::attachToScene()
 
 void LiDARFilamentRenderer::detachFromScene()
 {
+    hideMPCPrediction();
+
 
     liveEgoRequested_ = false;
     hideLiveEgo();
@@ -372,6 +374,8 @@ void LiDARFilamentRenderer::detachFromScene()
 
 void LiDARFilamentRenderer::reset()
 {
+    destroyMPCPredictionResources();
+
 
     destroyLiveEgoResources();
     destroyBoundingBoxResources();
@@ -2271,4 +2275,477 @@ void LiDARFilamentRenderer::updateEgoPose(
 
         liveEgoAttached_ = true;
     }
+}
+
+
+// F1_MPC_GPU_IMPLEMENTATION
+
+bool LiDARFilamentRenderer::createMPCPredictionResources()
+{
+    if (mpcPredictionMesh_ &&
+        mpcPredictionRenderable_) {
+
+        return true;
+    }
+
+    if (!context_ || !scene_) {
+        return false;
+    }
+
+    destroyMPCPredictionResources();
+
+    mjrfMeshConfig config;
+
+    mjrf_defaultMeshConfig(&config);
+
+    config.max_vertices = MPCPredictionGeometry::kVertexCapacity;
+    config.max_indices = MPCPredictionGeometry::kVertexCapacity;
+
+    config.num_attributes = 2;
+
+    config.attributes[0].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_POSITION;
+
+    config.attributes[0].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT3;
+
+    config.attributes[1].usage =
+        mjVERTEX_ATTRIBUTE_USAGE_COLOR;
+
+    config.attributes[1].type =
+        mjVERTEX_ATTRIBUTE_TYPE_FLOAT4;
+
+    config.interleaved = true;
+
+    config.index_type = mjINDEX_TYPE_U32;
+
+    config.primitive_type =
+        mjMESH_PRIMITIVE_TYPE_LINES;
+
+    mpcPredictionMesh_ =
+        mjrf_createMesh(context_, &config);
+
+    if (!mpcPredictionMesh_) {
+        return false;
+    }
+
+    mjrfRenderableParams params;
+
+    mjrf_defaultRenderableParams(&params);
+
+    params.cast_shadow = false;
+    params.receive_shadow = false;
+
+    mpcPredictionRenderable_ =
+        mjrf_createRenderable(
+            context_,
+            &params
+        );
+
+    if (!mpcPredictionRenderable_) {
+
+        destroyMPCPredictionResources();
+
+        return false;
+    }
+
+    mjrfMaterial material;
+
+    mjrf_defaultMaterial(&material);
+
+    material.color[0] = 1.0f;
+    material.color[1] = 1.0f;
+    material.color[2] = 1.0f;
+    material.color[3] = 1.0f;
+
+    material.decor = false;
+
+    mjrf_setRenderableMaterial(
+        mpcPredictionRenderable_,
+        &material
+    );
+
+    const float position[3] = {
+        0.0f, 0.0f, 0.0f
+    };
+
+    const float rotation[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+
+    const float size[3] = {
+        1.0f, 1.0f, 1.0f
+    };
+
+    mjrf_setRenderablePose(
+        mpcPredictionRenderable_,
+        position,
+        rotation
+    );
+
+    mjrf_setRenderableSize(
+        mpcPredictionRenderable_,
+        size
+    );
+
+    return true;
+}
+
+
+
+void LiDARFilamentRenderer::hideMPCPrediction()
+{
+    if (mpcPredictionAttached_ &&
+        scene_ &&
+        mpcPredictionRenderable_) {
+
+        mjrf_removeSceneRenderable(
+
+            scene_,
+
+            mpcPredictionRenderable_
+        );
+    }
+
+    mpcPredictionAttached_ = false;
+
+    mpcPredictionUploaded_ = false;
+}
+
+
+void LiDARFilamentRenderer::destroyMPCPredictionResources()
+{
+    hideMPCPrediction();
+
+    if (mpcPredictionRenderable_) {
+
+        mjrf_destroyRenderable(
+            mpcPredictionRenderable_
+        );
+
+        mpcPredictionRenderable_ = nullptr;
+    }
+
+    if (mpcPredictionMesh_) {
+
+        mjrf_destroyMesh(
+            mpcPredictionMesh_
+        );
+
+        mpcPredictionMesh_ = nullptr;
+    }
+
+    mpcPredictionSequence_ = 0;
+
+    mpcPredictionTimestamp_ = -1.0;
+
+    mpcPredictionGroundZ_ = 0.0;
+
+    mpcPredictionGeometry_.clear();
+}
+
+
+bool LiDARFilamentRenderer::updateMPCPrediction(
+
+    const MPCPredictionSnapshot& snapshot,
+
+    double simulationTime,
+
+    double groundZ
+
+)
+{
+    const char* enabled =
+        std::getenv("F1_MPC_PREDICTION_VIEW");
+
+    // F1_MPC_FOOTPRINT_GPU
+    // Environment setting is fixed for this process.
+
+    static const bool showFootprints = []() {
+
+        const char* value =
+            std::getenv("F1_MPC_FOOTPRINT_VIEW");
+
+        return value &&
+            std::strcmp(value, "1") == 0;
+
+    }();
+
+    if (!enabled ||
+
+        std::strcmp(enabled, "1") != 0 ||
+
+        !initialized_ ||
+
+        !enabled_ ||
+
+        !context_ ||
+
+        !scene_ ||
+
+        !snapshot.isFresh(simulationTime)) {
+
+        hideMPCPrediction();
+
+        return true;
+    }
+
+    // Do not upload the same MPC solution
+    // repeatedly at the graphics frame rate.
+
+    if (mpcPredictionUploaded_ &&
+
+        mpcPredictionAttached_ &&
+
+        snapshot.sequence ==
+            mpcPredictionSequence_ &&
+
+        snapshot.timestamp ==
+            mpcPredictionTimestamp_ &&
+
+        groundZ == mpcPredictionGroundZ_) {
+
+        return true;
+    }
+
+    if (!createMPCPredictionResources()) {
+
+        hideMPCPrediction();
+
+        return false;
+    }
+
+    const auto geometryStart =
+        std::chrono::steady_clock::now();
+
+    if (!mpcPredictionGeometry_.build(
+
+            snapshot,
+            simulationTime,
+            groundZ,
+            showFootprints)) {
+
+        hideMPCPrediction();
+
+        return false;
+    }
+
+    const double geometryMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now()
+                - geometryStart
+        ).count();
+
+    constexpr auto capacity =
+        MPCPredictionGeometry::kVertexCapacity;
+
+    const auto count =
+        mpcPredictionGeometry_.vertexCount;
+
+    if (count == 0 ||
+
+        count > capacity ||
+
+        count % 2 != 0) {
+
+        hideMPCPrediction();
+
+        return false;
+    }
+
+    const auto start =
+        std::chrono::steady_clock::now();
+
+    std::unique_ptr<LiDARUploadBuffer> buffer;
+
+    try {
+
+        buffer =
+            std::make_unique<LiDARUploadBuffer>();
+
+        buffer->vertices.resize(capacity);
+
+        std::copy_n(
+
+            mpcPredictionGeometry_.vertices.begin(),
+
+            count,
+
+            buffer->vertices.begin()
+        );
+
+        // Keep padding within valid mesh bounds.
+
+        std::fill(
+
+            buffer->vertices.begin() + count,
+
+            buffer->vertices.end(),
+
+            buffer->vertices[count - 1]
+        );
+
+    } catch (...) {
+
+        hideMPCPrediction();
+
+        return false;
+    }
+
+    mjrfMeshData data;
+
+    mjrf_defaultMeshData(&data);
+
+    data.num_vertices = capacity;
+
+    data.vertices[0] =
+        buffer->vertices.data();
+
+    // Sequential indices form independent
+    // pairs of line vertices.
+
+    data.num_indices = capacity;
+
+    data.indices = nullptr;
+
+    data.compute_bounds = true;
+
+    data.release =
+        &releaseLiDARUploadBuffer;
+
+    data.user_data =
+        buffer.release();
+
+    mjrf_uploadMesh(
+
+        mpcPredictionMesh_,
+
+        &data
+    );
+
+    mjrf_setRenderableMesh(
+
+        mpcPredictionRenderable_,
+
+        mpcPredictionMesh_,
+
+        0,
+
+        static_cast<int>(count)
+    );
+
+    if (!mpcPredictionAttached_) {
+
+        mjrf_addSceneRenderable(
+
+            scene_,
+
+            mpcPredictionRenderable_
+        );
+
+        mpcPredictionAttached_ = true;
+    }
+
+    mpcPredictionUploaded_ = true;
+
+    mpcPredictionSequence_ =
+        snapshot.sequence;
+
+    mpcPredictionTimestamp_ =
+        snapshot.timestamp;
+
+    mpcPredictionGroundZ_ =
+        groundZ;
+
+    const double uploadMs =
+
+        std::chrono::duration<
+            double,
+            std::milli
+        >(
+
+            std::chrono::steady_clock::now()
+                - start
+
+        ).count();
+
+
+    if (showFootprints &&
+        (snapshot.sequence == 1 ||
+         snapshot.sequence % 10 == 1)) {
+
+        std::printf(
+            "[F1 MPC FOOTPRINT GPU] "
+            "t=%.3f seq=%llu "
+            "footprints=%zu "
+            "swept_segments=%zu "
+            "footprint_lines=%zu "
+            "swept_lines=%zu "
+            "total_vertices=%zu "
+            "capacity=%zu "
+            "geometry_ms=%.3f "
+            "upload_ms=%.3f "
+            "valid=%d\n",
+
+            snapshot.timestamp,
+
+            static_cast<unsigned long long>(
+                snapshot.sequence
+            ),
+
+            mpcPredictionGeometry_.footprintCount,
+            mpcPredictionGeometry_.sweptSegmentCount,
+            mpcPredictionGeometry_.footprintLineCount,
+            mpcPredictionGeometry_.sweptLineCount,
+            mpcPredictionGeometry_.vertexCount,
+
+            MPCPredictionGeometry::kVertexCapacity,
+
+            geometryMs,
+            uploadMs,
+
+            static_cast<int>(
+                mpcPredictionGeometry_.valid
+            )
+        );
+    }
+
+    if (snapshot.sequence == 1 ||
+        snapshot.sequence % 10 == 1) {
+
+        std::printf(
+
+            "[F1 MPC GPU] "
+
+            "t=%.3f seq=%llu "
+
+            "states=%zu lines=%zu "
+
+            "horizon=%.3fs "
+
+            "distance=%.3fm "
+
+            "upload=%.3fms\n",
+
+            snapshot.timestamp,
+
+            static_cast<unsigned long long>(
+                snapshot.sequence
+            ),
+
+            snapshot.stateCount,
+
+            count / 2,
+
+            snapshot.duration(),
+
+            snapshot.pathLength(),
+
+            uploadMs
+        );
+    }
+
+    return true;
 }

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "LiDARSensor.h"
+#include "ExactForwardCorridorProbe.h"
 
 #include <cmath>
 #include <chrono>
@@ -62,6 +63,21 @@ bool LiDARSensor::initialize(
         }
 
         allocateBuffers();
+
+        // Load once per forward sensor lifecycle. Do not query or change the
+        // live planner's map from the asynchronous acquisition thread.
+        const char* route=std::getenv("F1_ADAPTIVE_ROUTE_PROBE");
+        const char* file=std::getenv("F1_AVOIDANCE_TRACK_CORRIDOR");
+        if(config_.hardware.model=="Virtual Forward 32" && route &&
+           std::strcmp(route,"1")==0 && file && *file){
+            auto map=std::make_unique<f1::TrackCorridorPrior>();
+            try {
+                if(map->loadFile(file))cruiseRoute_=std::move(map);
+            } catch(const std::exception&) {
+                cruiseRoute_.reset();
+            }
+            std::printf("[F1 ROUTE PROBE] map_loaded=%d\n",int(bool(cruiseRoute_)));
+        }
 
         initialized_ = true;
 
@@ -132,6 +148,7 @@ void LiDARSensor::reset()
     bodyId_ = -1;
 
     scanPattern_.reset();
+    cruiseRoute_.reset();
 
     worldDirections_.clear();
     rayDistances_.clear();
@@ -509,6 +526,15 @@ void LiDARSensor::generatePointCloud(
 
     measurement.ranges.assign(count, -1.0f);
 
+    measurement.rayStatuses.assign(
+        count,
+        LiDARRayStatus::Unknown
+    );
+
+    measurement.rayMinimumRangeM = minRange;
+
+    measurement.rayMaximumRangeM = maxRange;
+
     // Store scan dimensions.
 
     measurement.verticalChannels =
@@ -524,6 +550,21 @@ void LiDARSensor::generatePointCloud(
     for (std::size_t i = 0; i < count; ++i) {
 
         const double distance = rayDistances_[i];
+
+        measurement.rayStatuses[i] =
+
+            LiDARRayClassifier::classify(
+
+                distance,
+
+                geometryIds_[i],
+
+                static_cast<std::size_t>(model_->ngeom),
+
+                minRange,
+
+                maxRange
+            );
 
         // Reject invalid measurements.
 
@@ -590,8 +631,18 @@ bool LiDARSensor::read(
     // Invalidate previous measurement while retaining capacity.
 
     measurement.valid = false;
+    measurement.forwardPoints.clear();
+    measurement.forwardRanges.clear();
+    measurement.forwardRayStatuses.clear();
+    measurement.forwardMaxRange=0;
+    measurement.corridorProbe={};
+    measurement.forwardRayCount = 0;
+    measurement.forwardValid = false;
     measurement.points.clear();
     measurement.ranges.clear();
+    measurement.rayStatuses.clear();
+    measurement.rayMinimumRangeM = 0.0;
+    measurement.rayMaximumRangeM = 0.0;
 
     measurement.timestamp = timestamp;
     measurement.sequence = 0;
@@ -641,6 +692,35 @@ bool LiDARSensor::read(
 
         generatePointCloud(measurement);
 
+        // Capture the same immutable sensor pose before the optional exact
+        // long-range ray batch. Include the extra work in acquisition timing.
+        const bool poseOK=captureScanPose(data,timestamp);
+        const auto* adaptive=std::getenv("F1_ADAPTIVE_CRUISE");
+        const auto* extended=std::getenv("F1_ADAPTIVE_LONG_RANGE");
+        if(config_.hardware.model=="Virtual Forward 32" && adaptive &&
+           std::strcmp(adaptive,"1")==0 && extended && std::strcmp(extended,"1")==0){
+            measurement.corridorProbe.requested=true;
+            measurement.corridorProbe.stop=CorridorProbeStop::Invalid;
+            if(poseOK){
+                using Probe=f1::ExactForwardCorridorProbe;
+                const auto* route=std::getenv("F1_ADAPTIVE_ROUTE_PROBE");
+                const bool routeRequested=route && std::strcmp(route,"1")==0;
+                const auto p=routeRequested
+                    ? (cruiseRoute_ ? Probe::routePattern<mjtNum>(latestScanPose_,config_.range.maxM,*cruiseRoute_)
+                                    : Probe::Pattern<mjtNum>{})
+                    : Probe::pattern<mjtNum>(latestScanPose_,config_.range.maxM);
+                if(p.count){
+                    std::array<mjtNum,Probe::kMaxRays> distances{};
+                    std::array<int,Probe::kMaxRays> ids{};
+                    distances.fill(-1);ids.fill(-1);
+                    mj_multiRay(model_,data,data->site_xpos+3*siteId_,p.directions.data(),
+                        geometryGroups_.data(),1,-1,ids.data(),distances.data(),nullptr,
+                        static_cast<int>(p.count),static_cast<mjtNum>(config_.range.maxM));
+                    measurement.corridorProbe=Probe::evaluate(p,distances,ids,model_->ngeom);
+                }
+            }
+        }
+
         // Step 4: Calculate acquisition duration.
 
         const auto endTime =
@@ -655,10 +735,7 @@ bool LiDARSensor::read(
 
         measurement.sequence = ++sampleCount_;
         measurement.valid = true;
-        if (!captureScanPose(data, timestamp)) {
-
-            latestScanPose_.valid = false;
-        }
+        if (!poseOK) latestScanPose_.valid = false;
         return true;
     }
     catch (const std::exception& exception) {
@@ -666,6 +743,9 @@ bool LiDARSensor::read(
         measurement.valid = false;
         measurement.points.clear();
         measurement.ranges.clear();
+        measurement.rayStatuses.clear();
+        measurement.rayMinimumRangeM = 0.0;
+        measurement.rayMaximumRangeM = 0.0;
         measurement.validPoints = 0;
         measurement.totalRays = 0;
 

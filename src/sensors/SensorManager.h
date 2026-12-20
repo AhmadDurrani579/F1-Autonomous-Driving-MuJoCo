@@ -187,6 +187,7 @@ private:
 
     std::uint64_t lidarSubmitted_ = 0;
     std::uint64_t lidarSkipped_ = 0;
+    std::uint64_t lidarWaitedSequence_ = 0;
 
     LiDARWorker lidarWorker_;
 

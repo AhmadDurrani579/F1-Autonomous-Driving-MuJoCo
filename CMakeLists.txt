@@ -324,3 +324,13 @@ target_compile_features(
 
 # ==========================================
 # ==========================================
+
+# ==========================================
+# F1 GEOMETRY REGRESSION TESTS
+# ==========================================
+
+include(CTest)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests/geometry)
+endif()

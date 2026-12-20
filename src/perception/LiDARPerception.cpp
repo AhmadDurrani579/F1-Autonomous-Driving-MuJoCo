@@ -1,9 +1,12 @@
 #include "CorridorCoverage.h"
+#include "../geometry/FlatMapGroundResidual.h"
+#include "../planning/Phase68Config.h"
 #include <utility>
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
+#include <cstdio>
 #include "LiDARPerception.h"
 
 #include <chrono>
@@ -97,7 +100,7 @@ bool LiDARPerception::process(
     // Record original point count.
 
     statistics_.inputPoints =
-        measurement.points.size();
+        measurement.points.size() + measurement.forwardPoints.size();
 
     // ==========================================
     // Stage 1: Point cloud conversion
@@ -565,14 +568,35 @@ bool LiDARPerception::process(
         const auto& clusterStats =
             obstacleClusterer_.statistics();
 
+        std::size_t roadResidualGroups=0, roadResidualPoints=0;
+        const char* flatMode=std::getenv("F1_PHASE68_FLAT_MONZA_GROUND");
+        const char* track=std::getenv("F1_TRACK");
+        if (f1::Phase68Config::enabled() && flatMode &&
+            std::strcmp(flatMode,"1")==0 && track && std::strcmp(track,"monza")==0) {
+            f1::ObstacleScanPose pose{};
+            pose.position=trackingPose.position;pose.rotation=trackingPose.rotation;
+            pose.timestamp=trackingPose.timestamp;pose.sequence=measurement.sequence;
+            pose.valid=trackingPose.valid &&
+                std::abs(trackingPose.timestamp-measurement.timestamp)<=1e-9;
+            const auto removed=f1::FlatMapGroundResidual::removeConfirmed(
+                *groundCloud_,*nonGroundCloud_,pose,clusters_);
+            roadResidualGroups=removed.groups;
+            roadResidualPoints=removed.points;
+            if (roadResidualGroups>0) {
+                std::printf("[F1 FLAT ROAD RESIDUAL] t=%.3f groups=%zu points=%zu band=%.3f extended_groups=%zu\n",
+                    measurement.timestamp,roadResidualGroups,roadResidualPoints,
+                    f1::FlatMapGroundResidual::band,removed.extendedGroups);
+            }
+        }
+
         statistics_.clusterCount =
-            clusterStats.clusterCount;
+            clusters_.size();
 
         statistics_.clusteredPoints =
-            clusterStats.clusteredPoints;
+            clusterStats.clusteredPoints - roadResidualPoints;
 
         statistics_.unclusteredPoints =
-            clusterStats.unclusteredPoints;
+            clusterStats.unclusteredPoints + roadResidualPoints;
 
         statistics_.clusteringTimeMs =
             clusterStats.processingTimeMs;

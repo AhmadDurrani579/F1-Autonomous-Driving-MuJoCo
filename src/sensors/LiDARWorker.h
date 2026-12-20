@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LiDARSensor.h"
+#include "ForwardLiDARPair.h"
 
 #include <thread>
 #include <mutex>
@@ -31,7 +32,8 @@ public:
     bool start(
         const mjModel* model,
         const LiDARConfig& config,
-        std::string& error
+        std::string& error,
+        bool forwardEnabled = false
     ) {
         stop();
 
@@ -61,6 +63,12 @@ public:
             return false;
         }
 
+        forwardEnabled_ = forwardEnabled;
+        if (forwardEnabled_ && !forwardSensor_.initialize(
+                model_.get(), f1::ForwardLiDARPair::profile(config), error)) {
+            stop();
+            return false;
+        }
         running_ = true;
 
         try {
@@ -118,6 +126,21 @@ public:
         return true;
     }
 
+    bool hasOutstanding() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pending_ || busy_ || resultReady_;
+    }
+
+    bool waitTake(Result& output, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!condition_.wait_for(lock, timeout, [this] {
+                return resultReady_ || !running_ || (!pending_ && !busy_);
+            }) || !resultReady_) return false;
+        output = std::move(result_);
+        resultReady_ = false;
+        return true;
+    }
+
     void stop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -133,6 +156,8 @@ public:
         }
 
         sensor_.reset();
+        forwardSensor_.reset();
+        forwardEnabled_ = false;
 
         data_.reset();
         model_.reset();
@@ -193,6 +218,18 @@ private:
 
             if (completed.valid) {
                 completed.pose = sensor_.latestScanPose();
+                if (forwardEnabled_) {
+                    LiDARData forward;
+                    completed.valid = forwardSensor_.read(
+                        data_.get(), timestamp, forward) &&
+                        f1::ForwardLiDARPair::attach(
+                            completed.measurement, completed.pose,
+                            std::move(forward), forwardSensor_.latestScanPose());
+                    if (!completed.valid) {
+                        completed.error = "Forward scan failed or unsynchronized: " +
+                                          forwardSensor_.lastError();
+                    }
+                }
             } else {
                 completed.error = sensor_.lastError();
             }
@@ -208,6 +245,7 @@ private:
 
                 result_ = std::move(completed);
                 resultReady_ = true;
+                condition_.notify_all();
             }
         }
     }
@@ -216,6 +254,8 @@ private:
     std::unique_ptr<mjData, DataDeleter> data_;
 
     LiDARSensor sensor_;
+    LiDARSensor forwardSensor_;
+    bool forwardEnabled_ = false;
 
     std::mutex mutex_;
     std::condition_variable condition_;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LiDARRayStatus.h"
+
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -15,6 +17,18 @@ struct LiDARPoint {
 
     std::uint16_t ring = 0;
     std::uint16_t column = 0;
+};
+
+enum class CorridorProbeStop : std::uint8_t { NotRequested, Invalid, Hit, RangeEnd };
+struct CorridorProbeEvidence {
+    bool requested=false;
+    bool valid=false;
+    double distance=0;
+    double blockedStation=0;
+    double returnDistance=0;
+    int returnGeom=-1;
+    CorridorProbeStop stop=CorridorProbeStop::NotRequested;
+    bool routeAligned=false;
 };
 
 struct LiDARData {
@@ -35,6 +49,25 @@ struct LiDARData {
     double acquisitionTimeMs = 0.0;
 
     bool valid = false;
+
+    // Organized ray evidence.
+
+    std::vector<LiDARRayStatus> rayStatuses;
+
+    double rayMinimumRangeM = 0.0;
+
+    double rayMaximumRangeM = 0.0;
+
+    // Optional synchronized forward observations; never part of the
+    // surround organized range/ring/column grid.
+    std::vector<LiDARPoint> forwardPoints;
+    std::size_t forwardRayCount = 0;
+    bool forwardValid = false;
+    std::vector<float> forwardRanges;
+    std::vector<LiDARRayStatus> forwardRayStatuses;
+    double forwardMaxRange = 0.0;
+    // Exact world-aligned sample rays from the synchronized virtual forward sensor.
+    CorridorProbeEvidence corridorProbe{};
 };
 
 struct LiDARScanPose {

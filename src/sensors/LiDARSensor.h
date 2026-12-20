@@ -6,6 +6,7 @@
 #include "LiDARConfig.h"
 #include "LiDARScanPattern.h"
 #include "SensorTypes.h"
+#include "../geometry/TrackCorridorPrior.h"
 
 #include <mujoco/mujoco.h>
 
@@ -78,6 +79,7 @@ private:
 
     LiDARConfig config_;
     LiDARScanPattern scanPattern_;
+    std::unique_ptr<f1::TrackCorridorPrior> cruiseRoute_;
 
     // Acquisition buffers
 
