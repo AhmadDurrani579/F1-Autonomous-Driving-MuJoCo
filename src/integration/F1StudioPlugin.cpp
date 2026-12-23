@@ -5755,7 +5755,7 @@ BoundaryTrackingPose trackingPose{};
                 "Target Speed (m/s)",
                 &requestedSpeed,
                 4.0f,
-                40.0f,
+                45.0f,
                 "%.1f"
             );
 

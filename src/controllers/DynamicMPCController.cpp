@@ -23,8 +23,15 @@ MPCConfig makeDynamicConfig() {
     config.maxPlannedAcceleration = 3.0;
     config.maxPlannedDeceleration = 3.0;
 
-    // DYNAMIC_MPC_LATERAL_V2
-    config.maxLateralAcceleration = 8.0;
+    // DYNAMIC_MPC_LATERAL_V3
+    //
+    // Permit the requested maximum speed on straights, while
+    // limiting curved sections using the measured stable envelope.
+    config.enableCurvatureSpeedPlanner = true;
+    config.maxLateralAcceleration = 6.5;
+
+    // DYNAMIC_MPC_STEERING_SMOOTHNESS_V1
+    config.steeringSecondDifferenceWeight = 50.0;
 
     config.enableSteeringDynamics = true;
     config.steeringNaturalFrequency = 52.41;

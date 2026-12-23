@@ -8,7 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-
+#include <memory>
+#include <stdexcept>
 namespace mujoco::studio {
 
 // ============================================================
@@ -118,7 +119,7 @@ bool CameraFilamentRenderer::initialize(
 void CameraFilamentRenderer::reset() noexcept
 {
     initialized_ = false;
-
+    readbackPool_.reset();
     renderer_ = nullptr;
 
     renderTarget_ =
@@ -381,8 +382,281 @@ bool CameraFilamentRenderer::capture(
 }
 
 // ============================================================
-// Getters
+// F1 ASYNCHRONOUS CAMERA READBACK
 // ============================================================
+
+bool CameraFilamentRenderer::beginAsyncReadback(
+    Renderer::View& cameraView,
+    double timestamp,
+    std::uint64_t sequence,
+    AsyncCapture& capture,
+    std::string& error)
+{
+    error.clear();
+
+    // Reject an already active capture.
+
+    if (capture.active) {
+
+        error = "Async capture already active";
+
+        return false;
+    }
+
+    capture.submitted = 0;
+    capture.reservation = {};
+
+    // Validate camera renderer state.
+
+    if (!initialized_ ||
+        renderer_ == nullptr ||
+        width_ <= 0 ||
+        height_ <= 0) {
+
+        error = "Camera renderer not initialized";
+
+        return false;
+    }
+
+    if (cameraView.render_target != renderTarget_) {
+
+        error = "Invalid camera readback render target";
+
+        return false;
+    }
+
+    if (cameraView.asyncReadback.has_value()) {
+
+        error = "Camera view already has a readback request";
+
+        return false;
+    }
+
+    // ========================================================
+    // Allocate the buffer pool only on first use.
+    // ========================================================
+
+    if (!readbackPool_) {
+
+        try {
+
+            readbackPool_ =
+                std::make_unique<ReadbackPool>(
+                    width_,
+                    height_
+                );
+
+        } catch (const std::exception& exception) {
+
+            error = exception.what();
+
+            return false;
+        }
+    }
+
+    // ========================================================
+    // Reserve a preallocated RGBA destination.
+    // ========================================================
+
+    const auto reservation =
+        readbackPool_->acquire(
+            timestamp,
+            sequence
+        );
+
+    if (!reservation) {
+
+        // No free buffer or invalid capture metadata.
+        // Do not block the rendering pipeline.
+
+        return false;
+    }
+
+    capture.reservation = *reservation;
+
+    capture.active = true;
+
+    // ========================================================
+    // Configure asynchronous readback.
+    // ========================================================
+
+    Renderer::View::AsyncReadback async;
+
+    async.output =
+        capture.reservation.pixels;
+
+    async.numBytes =
+        capture.reservation.numBytes;
+
+    async.completionCallback =
+        &ReadbackPool::onReadbackComplete;
+
+    async.userData =
+        capture.reservation.userData;
+
+    async.submitted =
+        &capture.submitted;
+
+    // Disable the existing synchronous readback.
+
+    cameraView.readback = false;
+
+    cameraView.asyncReadback = async;
+
+    return true;
+}
+
+// ============================================================
+// Finalize asynchronous submission
+// ============================================================
+
+void CameraFilamentRenderer::finishAsyncReadback(
+    AsyncCapture& capture)
+{
+    if (!capture.active) {
+
+        return;
+    }
+
+    // If rendering was skipped or the native request
+    // was rejected, recover the unused CPU buffer.
+
+    if (capture.submitted == 0 &&
+        readbackPool_) {
+
+        readbackPool_->cancel(
+            capture.reservation
+        );
+    }
+
+    // Submitted buffers remain owned by the pool
+    // until the GPU completion callback.
+
+    capture.active = false;
+
+    capture.reservation = {};
+
+    capture.submitted = 0;
+}
+
+// ============================================================
+// Consume completed RGBA frame
+// ============================================================
+
+bool CameraFilamentRenderer::consumeAsyncFrame(
+    std::vector<std::uint8_t>& pixels,
+    double& timestamp,
+    std::uint64_t& sequence,
+    std::string& error)
+{
+    error.clear();
+
+    if (!readbackPool_) {
+
+        return false;
+    }
+
+    try {
+
+        const bool consumed =
+            readbackPool_->consumeReady(
+
+                [&](const ReadbackPool::FrameView& frame) {
+
+                    const std::size_t pixelCount =
+                        static_cast<std::size_t>(
+                            frame.width
+                        ) *
+                        static_cast<std::size_t>(
+                            frame.height
+                        );
+
+                    if (frame.rgba.size() !=
+                        pixelCount * 4) {
+
+                        throw std::runtime_error(
+                            "Invalid async RGBA frame size"
+                        );
+                    }
+
+                    // Retain vector capacity between captures.
+
+                    pixels.resize(pixelCount * 3);
+
+                    // ========================================
+                    // Convert RGBA8 to RGB8.
+                    // ========================================
+
+                    const auto* source =
+                        frame.rgba.data();
+
+                    auto* destination =
+                        pixels.data();
+
+                    for (std::size_t i = 0;
+                         i < pixelCount;
+                         ++i) {
+
+                        destination[0] = source[0];
+                        destination[1] = source[1];
+                        destination[2] = source[2];
+
+                        source += 4;
+
+                        destination += 3;
+                    }
+
+                    // Preserve the original capture metadata.
+
+                    timestamp = frame.timestamp;
+
+                    sequence = frame.sequence;
+                }
+            );
+
+        if (!consumed) {
+
+            return false;
+        }
+
+        ++frameCount_;
+
+        return true;
+
+    } catch (const std::exception& exception) {
+
+        error = exception.what();
+
+        return false;
+    }
+}
+
+// ============================================================
+// Reset outstanding camera frames
+// ============================================================
+
+void CameraFilamentRenderer::resetAsyncReadback()
+{
+    if (readbackPool_) {
+
+        readbackPool_->reset();
+    }
+}
+
+// ============================================================
+// Readback statistics
+// ============================================================
+
+CameraFilamentRenderer::ReadbackPool::Statistics
+CameraFilamentRenderer::asyncStatistics() const
+{
+    if (!readbackPool_) {
+
+        return {};
+    }
+
+    return readbackPool_->statistics();
+}
 
 bool CameraFilamentRenderer::isInitialized() const noexcept
 {
