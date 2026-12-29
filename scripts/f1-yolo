@@ -1,0 +1,42 @@
+#!/bin/zsh
+
+# Formula 1 project directory
+f1_yolo_script_dir="${0:A:h}"
+f1_yolo_project="${f1_yolo_script_dir:h}"
+cd "$f1_yolo_project" || exit 1
+
+# CasADi shared libraries required by MPC
+export DYLD_LIBRARY_PATH="$HOME/projects/casadi-install/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+
+# Launch MuJoCo Studio with our Formula 1 car
+# Default runtime settings; individual values can be overridden.
+export F1_TRACK="${F1_TRACK:-monza}"
+export F1_LIDAR_ASYNC="${F1_LIDAR_ASYNC:-1}"
+export F1_RGB_CAMERA="${F1_RGB_CAMERA:-0}"
+export F1_CAMERA_VERBOSE="${F1_CAMERA_VERBOSE:-0}"
+export F1_MPC_PREDICTION_VIEW="${F1_MPC_PREDICTION_VIEW:-1}"
+export F1_LOCAL_AVOIDANCE="${F1_LOCAL_AVOIDANCE:-0}"
+export F1_ADAPTIVE_CRUISE="${F1_ADAPTIVE_CRUISE:-0}"
+
+# Visual-only camera and LiDAR fusion is enabled by default.
+# Run F1_FUSION=0 f1 to use the original Monza setup.
+if [[ "${F1_FUSION:-1}" == "1" ]]; then
+  # Default to the tested three-class model and visual-only sign candidates.
+  # Set either variable to 0 when launching to disable that feature.
+  export F1_FUSION_MULTICLASS="${F1_FUSION_MULTICLASS:-1}"
+  export F1_SIGN_POINT_ESTIMATE="${F1_SIGN_POINT_ESTIMATE:-$F1_FUSION_MULTICLASS}"
+  export F1_FUSION_CAMERA_CONFIG="${F1_FUSION_CAMERA_CONFIG:-config/camera-fov60-test.yaml}"
+  if [[ "${F1_FUSION_MULTICLASS:-0}" == "1" ]]; then
+    exec "$PWD/.venv-yolo/bin/python" "$PWD/scripts/launch_f1_yolo_fusion.py" \
+      --project "$PWD" \
+      --scene "${F1_FUSION_SCENE:-models/monza-green-strip-readable-sign-test.xml}" \
+      --model "logs/camera/yolo-training/f1-three-class-pilot/weights/best.pt" \
+      --confidence 0.25
+  fi
+  exec "$PWD/.venv-yolo/bin/python" "$PWD/scripts/launch_f1_yolo_fusion.py" \
+    --project "$PWD" \
+    --scene "${F1_FUSION_SCENE:-models/monza-green-strip-readable-sign-test.xml}"
+fi
+
+exec "$HOME/projects/mujoco-source/build-f1-studio/bin/mujoco_studio" \
+  --model_file="$PWD/models/monza-clear-camera-validation.xml"

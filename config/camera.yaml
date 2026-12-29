@@ -5,5 +5,5 @@ camera:
   width: 1920
   height: 1080
   frequency_hz: 10.0
-  vertical_fov_deg: 45.0
+  vertical_fov_deg: 60.0
   encoding: "rgb8"

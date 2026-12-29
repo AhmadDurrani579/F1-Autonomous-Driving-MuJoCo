@@ -566,6 +566,14 @@ bool LiDARVisualizer::updateClusters(
         return false;
     }
 
+    // Copy only for opt-in diagnostics. These are valid, range-checked
+    // sensor returns; they are not the unfiltered ray buffer.
+    const char* pointDiag = std::getenv("F1_POINT_DIAG");
+    diagnosticSensorPoints_.clear();
+    if (pointDiag && std::strcmp(pointDiag, "1") == 0 &&
+        renderPoints_.size() <= 65536) {
+        diagnosticSensorPoints_ = renderPoints_;
+    }
     // Replace raw rendering points with processed
     // perception points. Raw sensor data is unchanged.
     renderPoints_.clear();

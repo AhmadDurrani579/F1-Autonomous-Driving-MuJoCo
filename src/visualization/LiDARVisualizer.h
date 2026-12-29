@@ -80,6 +80,11 @@ public:
     const std::vector<LiDARRenderPoint>&
     renderPoints() const;
 
+    // Optional diagnostic: valid sensor returns before perception filtering.
+    const std::vector<LiDARRenderPoint>& diagnosticSensorPoints() const {
+        return diagnosticSensorPoints_;
+    }
+
     const std::vector<LiDARBoundingBox>&
         boundingBoxes() const;
 
@@ -127,6 +132,8 @@ private:
 
     std::vector<LiDARRenderPoint>
         renderPoints_;
+
+    std::vector<LiDARRenderPoint> diagnosticSensorPoints_;
 
     std::vector<LiDARBoundingBox>
         boundingBoxes_;
